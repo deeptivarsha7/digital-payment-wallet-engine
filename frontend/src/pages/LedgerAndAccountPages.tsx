@@ -13,9 +13,11 @@ export const TransactionsPage: React.FC = () => {
   const [q, setQ] = useState("");
   const [txType, setTxType] = useState("");
   const [status, setStatus] = useState("");
+  const [offset, setOffset] = useState(0);
+  const pageSize = 25;
 
-  const load = () => {
-    const params = new URLSearchParams({ limit: "100" });
+  const load = (targetOffset = offset) => {
+    const params = new URLSearchParams({ limit: String(pageSize), offset: String(targetOffset) });
     if (q.trim()) params.set("q", q.trim());
     if (txType) params.set("tx_type", txType);
     if (status) params.set("status", status);
@@ -23,7 +25,10 @@ export const TransactionsPage: React.FC = () => {
       .then((r) => setItems(r.items))
       .catch(() => {});
   };
-  useEffect(load, [txType, status]);
+  useEffect(() => {
+    setOffset(0);
+    load(0);
+  }, [txType, status]);
 
   return (
     <AppLayout title="Transaction History & Statements" subtitle="Searchable payment history with downloadable CSV and PDF statements">
@@ -48,9 +53,18 @@ export const TransactionsPage: React.FC = () => {
               <option value="FAILED">FAILED</option>
               <option value="PARTIALLY_REFUNDED">PARTIALLY_REFUNDED</option>
               <option value="REFUNDED">REFUNDED</option>
+              <option value="REVERSED">REVERSED</option>
               <option value="DISPUTED">DISPUTED</option>
             </select>
-            <button className="btn btn-secondary" onClick={load}>Filter</button>
+            <button
+              className="btn btn-secondary"
+              onClick={() => {
+                setOffset(0);
+                load(0);
+              }}
+            >
+              Filter
+            </button>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
@@ -110,6 +124,35 @@ export const TransactionsPage: React.FC = () => {
               ))}
             </tbody>
           </table>
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 14 }}>
+          <span style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+            Page {Math.floor(offset / pageSize) + 1} · Showing {items.length} row(s)
+          </span>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              className="btn btn-secondary"
+              disabled={offset === 0}
+              onClick={() => {
+                const next = Math.max(0, offset - pageSize);
+                setOffset(next);
+                load(next);
+              }}
+            >
+              Previous
+            </button>
+            <button
+              className="btn btn-secondary"
+              disabled={items.length < pageSize}
+              onClick={() => {
+                const next = offset + pageSize;
+                setOffset(next);
+                load(next);
+              }}
+            >
+              Next
+            </button>
+          </div>
         </div>
       </div>
     </AppLayout>

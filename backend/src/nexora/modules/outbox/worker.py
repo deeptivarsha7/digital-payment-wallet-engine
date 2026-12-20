@@ -2,10 +2,11 @@ import asyncio
 import json
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +19,19 @@ from nexora.modules.notification.router import ws_hub
 from nexora.modules.outbox.models import OutboxEvent, ProcessedEvent
 
 logger = logging.getLogger("nexora.outbox")
+
+
+@dataclass(frozen=True)
+class ClaimedOutboxEvent:
+    id: uuid.UUID
+    aggregate_type: str
+    aggregate_id: str
+    event_type: str
+    event_version: int
+    topic: str
+    partition_key: str
+    payload: dict[str, Any]
+    retry_count: int
 
 
 class OutboxDispatcher:
@@ -51,7 +65,7 @@ class OutboxDispatcher:
             await self._kafka_producer.stop()
             self._kafka_producer = None
 
-    async def _deliver_to_broker(self, event: OutboxEvent) -> str:
+    async def _deliver_to_broker(self, event: OutboxEvent | ClaimedOutboxEvent) -> str:
         settings = get_settings()
         if self.simulate_kafka_outage:
             raise ConnectionError("Simulated Kafka broker outage active")
@@ -64,6 +78,7 @@ class OutboxDispatcher:
             value = json.dumps(
                 {
                     "event_id": str(event.id),
+                    "event_version": getattr(event, "event_version", 1),
                     "event_type": event.event_type,
                     "aggregate_type": event.aggregate_type,
                     "aggregate_id": event.aggregate_id,
@@ -248,16 +263,40 @@ async def handle_event_idempotently(
     return True
 
 
-async def flush_outbox_batch(limit: int = 50) -> dict[str, int]:
-    """Claim and publish pending/retrying outbox events with retry backoff and poison DLQ."""
+async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> dict[str, int]:
+    """
+    Claim pending/retrying outbox events with FOR UPDATE SKIP LOCKED + lease,
+    commit the claim to release all DB locks before performing broker network I/O,
+    and finalize results in a second short transaction.
+    """
     settings = get_settings()
     factory = get_session_factory()
     now = datetime.now(UTC)
-    published_count = 0
-    failed_count = 0
-    poison_count = 0
+    claim_owner = worker_id or f"worker-{uuid.uuid4().hex[:12]}"
+    lease_until = now + timedelta(seconds=settings.outbox_lease_seconds)
 
+    claimed: list[ClaimedOutboxEvent] = []
+    recovered_leases = 0
+
+    # Phase 1: Short transaction to recover expired leases and claim a batch via SKIP LOCKED
     async with factory() as session:
+        lease_recovery = await session.execute(
+            update(OutboxEvent)
+            .where(
+                OutboxEvent.status == OutboxStatus.PROCESSING.value,
+                OutboxEvent.lease_expires_at.is_not(None),
+                OutboxEvent.lease_expires_at < now,
+            )
+            .values(
+                status=OutboxStatus.RETRYING.value,
+                locked_by=None,
+                lease_expires_at=None,
+                next_retry_at=now,
+                last_error="Worker claim lease expired prior to publish acknowledgement",
+            )
+        )
+        recovered_leases = int(cast(CursorResult[Any], lease_recovery).rowcount or 0)
+
         res = await session.execute(
             select(OutboxEvent)
             .where(
@@ -268,39 +307,81 @@ async def flush_outbox_batch(limit: int = 50) -> dict[str, int]:
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        events = res.scalars().all()
+        rows = res.scalars().all()
+        for ev in rows:
+            ev.status = OutboxStatus.PROCESSING.value
+            ev.locked_by = claim_owner
+            ev.lease_expires_at = lease_until
+            claimed.append(
+                ClaimedOutboxEvent(
+                    id=ev.id,
+                    aggregate_type=ev.aggregate_type,
+                    aggregate_id=ev.aggregate_id,
+                    event_type=ev.event_type,
+                    event_version=ev.event_version,
+                    topic=ev.topic,
+                    partition_key=ev.partition_key,
+                    payload=dict(ev.payload),
+                    retry_count=ev.retry_count,
+                )
+            )
+        await session.commit()
 
-        for ev in events:
-            try:
-                channel = await outbox_dispatcher._deliver_to_broker(ev)
-                if channel == "LOCAL_EVENT_BUS":
+    # Phase 2: Deliver outside any database transaction or row lock
+    outcomes: list[tuple[ClaimedOutboxEvent, str | None, str | None]] = []
+    for item in claimed:
+        try:
+            deliv_channel = await outbox_dispatcher._deliver_to_broker(item)
+            outcomes.append((item, deliv_channel, None))
+        except Exception as exc:
+            outcomes.append((item, None, str(exc)[:480]))
+
+    published_count = 0
+    failed_count = 0
+    poison_count = 0
+
+    # Phase 3: Finalize statuses in a second short transaction
+    async with factory() as session:
+        fin_now = datetime.now(UTC)
+        for item, fin_channel, err_msg in outcomes:
+            ev_row = await session.get(OutboxEvent, item.id)
+            if ev_row is None or ev_row.locked_by != claim_owner:
+                continue
+            if fin_channel is not None:
+                if fin_channel == "LOCAL_EVENT_BUS":
                     await handle_event_idempotently(
                         session,
-                        event_id=ev.id,
-                        event_type=ev.event_type,
-                        payload=ev.payload,
+                        event_id=item.id,
+                        event_type=item.event_type,
+                        payload=item.payload,
                     )
-                ev.status = OutboxStatus.PUBLISHED.value
-                ev.delivery_channel = channel
-                ev.published_at = datetime.now(UTC)
-                ev.last_error = None
+                ev_row.status = OutboxStatus.PUBLISHED.value
+                ev_row.delivery_channel = fin_channel
+                ev_row.published_at = fin_now
+                ev_row.last_error = None
+                ev_row.locked_by = None
+                ev_row.lease_expires_at = None
                 published_count += 1
-            except Exception as exc:
-                ev.retry_count += 1
-                ev.last_error = str(exc)[:480]
-                if ev.retry_count >= settings.outbox_max_retries:
-                    ev.status = OutboxStatus.POISON.value
+            else:
+                ev_row.retry_count += 1
+                ev_row.last_error = err_msg
+                ev_row.locked_by = None
+                ev_row.lease_expires_at = None
+                if ev_row.retry_count >= settings.outbox_max_retries:
+                    ev_row.status = OutboxStatus.POISON.value
                     poison_count += 1
                 else:
-                    ev.status = OutboxStatus.RETRYING.value
-                    backoff_sec = min(60, 2**ev.retry_count)
-                    ev.next_retry_at = datetime.now(UTC) + timedelta(seconds=backoff_sec)
+                    ev_row.status = OutboxStatus.RETRYING.value
+                    backoff_sec = min(60, 2**ev_row.retry_count)
+                    ev_row.next_retry_at = fin_now + timedelta(seconds=backoff_sec)
                     failed_count += 1
 
         pending_gauge = (
             await session.execute(
                 select(func.count(OutboxEvent.id)).where(
-                    OutboxEvent.status.in_([OutboxStatus.PENDING.value, OutboxStatus.RETRYING.value])
+                    OutboxEvent.status.in_(
+                        [OutboxStatus.PENDING.value, OutboxStatus.RETRYING.value, OutboxStatus.PROCESSING.value]
+                    )
                 )
             )
         ).scalar_one()
@@ -317,6 +398,7 @@ async def flush_outbox_batch(limit: int = 50) -> dict[str, int]:
         "published": published_count,
         "retried": failed_count,
         "poisoned": poison_count,
+        "recovered_leases": recovered_leases,
     }
 
 

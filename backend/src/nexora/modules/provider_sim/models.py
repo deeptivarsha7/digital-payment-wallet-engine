@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, String
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -40,12 +40,16 @@ class WebhookEvent(Base):
     __tablename__ = "webhook_events"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    provider_name: Mapped[str] = mapped_column(String(48), nullable=False, default="NEXAPAY_SIM_GATEWAY")
     provider_event_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     provider_reference: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     event_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    operation_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     signature_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     processing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="RECEIVED")
+    delivery_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -17,6 +17,7 @@ export const AddMoneyPage: React.FC = () => {
   const [methods, setMethods] = useState<PaymentMethod[]>([]);
   const [pmLabel, setPmLabel] = useState("Axis Bank Savings");
   const [pmMask, setPmMask] = useState("AXIS •••• 3104");
+  const [idemKey, setIdemKey] = useState(newIdempotencyKey);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -38,9 +39,13 @@ export const AddMoneyPage: React.FC = () => {
     setLoading(true);
     try {
       const minor = toMinor(amount, selectedWallet.currency);
+      if (minor <= 0) {
+        setErr("Enter a valid positive amount respecting currency precision.");
+        return;
+      }
       const res = await apiRequest<Record<string, unknown>>("/funding", {
         method: "POST",
-        idempotencyKey: newIdempotencyKey(),
+        idempotencyKey: idemKey,
         body: {
           wallet_id: selectedWallet.id,
           amount_minor: minor,
@@ -77,12 +82,23 @@ export const AddMoneyPage: React.FC = () => {
         <div className="card">
           <h3 style={{ margin: "0 0 14px" }}>Deposit Funds</h3>
           {err && <div className="alert alert-error">{err}</div>}
-          {result && (
-            <div className="alert alert-success">
-              Funding <span className="mono">{String(result.reference)}</span> status:{" "}
-              <strong>{String(result.status)}</strong> ({String(result.amount_formatted)})
-            </div>
-          )}
+          {result && (() => {
+            const st = String(result.status || "").toUpperCase();
+            const alertClass =
+              st === "SUCCEEDED" ? "alert-success" : st === "FAILED" ? "alert-error" : "alert-warning";
+            return (
+              <div className={`alert ${alertClass}`}>
+                Funding <span className="mono">{String(result.reference)}</span> · Status:{" "}
+                <strong>{st}</strong> ({String(result.amount_formatted)})
+                {result.idempotent_replay ? " · Safe duplicate replay" : ""}
+                {st === "UNKNOWN" || st === "PENDING" || st === "PROCESSING" ? (
+                  <div style={{ fontSize: 12, marginTop: 4 }}>
+                    Awaiting final settlement confirmation — keep the same idempotency key on retry to avoid double charges.
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
           <form onSubmit={handleFund} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
               <label className="field-label">Destination Wallet</label>
@@ -119,9 +135,23 @@ export const AddMoneyPage: React.FC = () => {
                 </select>
               </div>
             </div>
-            <button className="btn btn-primary" type="submit" disabled={loading}>
-              {loading ? "Processing..." : "Add Funds to Wallet"}
-            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn btn-primary" type="submit" disabled={loading} style={{ flex: 1 }}>
+                {loading ? "Processing..." : "Add Funds to Wallet"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setIdemKey(newIdempotencyKey());
+                  setResult(null);
+                  setErr(null);
+                }}
+                title="Generate fresh idempotency key for a new deposit"
+              >
+                <RefreshCw size={14} /> New Key
+              </button>
+            </div>
           </form>
         </div>
 
@@ -507,6 +537,7 @@ export const WithdrawPage: React.FC = () => {
   const [walletId, setWalletId] = useState("");
   const [amount, setAmount] = useState("1000");
   const [simMode, setSimMode] = useState("SUCCESS");
+  const [idemKey, setIdemKey] = useState(newIdempotencyKey);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -519,12 +550,17 @@ export const WithdrawPage: React.FC = () => {
     setResult(null);
     setLoading(true);
     try {
+      const minor = toMinor(amount, selectedWallet.currency);
+      if (minor <= 0) {
+        setErr("Enter a valid positive amount respecting currency precision.");
+        return;
+      }
       const res = await apiRequest<Record<string, unknown>>("/withdrawals", {
         method: "POST",
-        idempotencyKey: newIdempotencyKey(),
+        idempotencyKey: idemKey,
         body: {
           wallet_id: selectedWallet.id,
-          amount_minor: toMinor(amount, selectedWallet.currency),
+          amount_minor: minor,
           currency: selectedWallet.currency,
           sim_mode: simMode,
         },
@@ -544,12 +580,22 @@ export const WithdrawPage: React.FC = () => {
         <div className="card">
           <h3 style={{ margin: "0 0 14px" }}>Bank Payout</h3>
           {err && <div className="alert alert-error">{err}</div>}
-          {result && (
-            <div className="alert alert-info">
-              Withdrawal <span className="mono">{String(result.reference)}</span> · Status:{" "}
-              <strong>{String(result.status)}</strong> · Hold Status: <strong>{String(result.hold_status)}</strong>
-            </div>
-          )}
+          {result && (() => {
+            const st = String(result.status || "").toUpperCase();
+            const alertClass =
+              st === "SUCCEEDED" ? "alert-success" : st === "FAILED" ? "alert-error" : "alert-warning";
+            return (
+              <div className={`alert ${alertClass}`}>
+                Withdrawal <span className="mono">{String(result.reference)}</span> · Status:{" "}
+                <strong>{st}</strong> · Hold Status: <strong>{String(result.hold_status)}</strong>
+                {st === "UNKNOWN" || st === "PENDING" || st === "PROCESSING" ? (
+                  <div style={{ fontSize: 12, marginTop: 4 }}>
+                    Hold remains active until bank confirmation or automated reconciliation confirms final state.
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
           <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
               <label className="field-label">Source Wallet</label>
@@ -574,9 +620,22 @@ export const WithdrawPage: React.FC = () => {
                 <option value="TIMEOUT">Gateway Timeout (Pending Reconciliation)</option>
               </select>
             </div>
-            <button className="btn btn-primary" type="submit" disabled={loading}>
-              {loading ? "Processing Payout..." : "Withdraw to Bank"}
-            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn btn-primary" type="submit" disabled={loading} style={{ flex: 1 }}>
+                {loading ? "Processing Payout..." : "Withdraw to Bank"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setIdemKey(newIdempotencyKey());
+                  setResult(null);
+                  setErr(null);
+                }}
+              >
+                <RefreshCw size={14} /> New Key
+              </button>
+            </div>
           </form>
         </div>
         <div className="card">

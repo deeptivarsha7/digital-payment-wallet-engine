@@ -132,7 +132,11 @@ async def clean_db(prepare_database: None) -> AsyncGenerator[None, None]:
         table_names = [t.name for t in reversed(Base.metadata.sorted_tables)]
         if table_names:
             joined = ", ".join(table_names)
+            await session.execute(text("ALTER TABLE ledger_entries DISABLE TRIGGER trg_no_truncate_ledger_entries"))
+            await session.execute(text("ALTER TABLE audit_logs DISABLE TRIGGER trg_no_truncate_audit_logs"))
             await session.execute(text(f"TRUNCATE TABLE {joined} RESTART IDENTITY CASCADE"))
+            await session.execute(text("ALTER TABLE audit_logs ENABLE TRIGGER trg_no_truncate_audit_logs"))
+            await session.execute(text("ALTER TABLE ledger_entries ENABLE TRIGGER trg_no_truncate_ledger_entries"))
             await session.commit()
     yield
 

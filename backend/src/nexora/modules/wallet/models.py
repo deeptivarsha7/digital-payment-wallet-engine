@@ -26,6 +26,10 @@ class Wallet(Base):
             "status IN ('ACTIVE','FROZEN','SUSPENDED','CLOSED')",
             name="chk_wallets_status",
         ),
+        CheckConstraint(
+            "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
+            name="chk_wallets_currency_supported",
+        ),
         UniqueConstraint("user_id", "currency", "label", name="uq_wallet_user_currency_label"),
         Index("idx_wallet_user", "user_id"),
     )
@@ -49,7 +53,14 @@ class Wallet(Base):
 class TransactionHold(Base):
     __tablename__ = "transaction_holds"
     __table_args__ = (
-        CheckConstraint("amount_minor > 0", name="chk_hold_amount_positive"),
+        CheckConstraint(
+            "amount_minor > 0 AND amount_minor <= 100000000000000",
+            name="chk_hold_amount_bounds",
+        ),
+        CheckConstraint(
+            "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
+            name="chk_hold_currency_supported",
+        ),
         CheckConstraint(
             "status IN ('ACTIVE','CAPTURED','RELEASED','EXPIRED')",
             name="chk_hold_status",

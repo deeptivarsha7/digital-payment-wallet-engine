@@ -131,6 +131,8 @@ async def process_verified_provider_webhook(
     provider_event_id = str(payload["provider_event_id"])
     provider_reference = str(payload["provider_reference"])
     event_type = str(payload["event_type"])
+    payload_op_type = str(payload.get("operation_type") or "").upper() or None
+    provider_name = str(payload.get("provider_name") or "NEXAPAY_SIM_GATEWAY")
     reported_status = str(payload["status"]).upper()
     failure_reason = payload.get("failure_reason")
 
@@ -140,12 +142,15 @@ async def process_verified_provider_webhook(
         pg_insert(WebhookEvent)
         .values(
             id=wh_id,
+            provider_name=provider_name,
             provider_event_id=provider_event_id,
             provider_reference=provider_reference,
             event_type=event_type,
+            operation_type=payload_op_type,
             payload=payload,
             signature_verified=True,
             processing_status="RECEIVED",
+            delivery_attempts=1,
             received_at=now,
         )
         .on_conflict_do_nothing(index_elements=["provider_event_id"])
@@ -153,6 +158,12 @@ async def process_verified_provider_webhook(
     )
     inserted = (await session.execute(ins)).scalar_one_or_none()
     if inserted is None:
+        existing_wh_res = await session.execute(
+            select(WebhookEvent).where(WebhookEvent.provider_event_id == provider_event_id).with_for_update()
+        )
+        existing_wh = existing_wh_res.scalar_one_or_none()
+        if existing_wh is not None:
+            existing_wh.delivery_attempts += 1
         return {
             "status": "DUPLICATE_IGNORED",
             "provider_event_id": provider_event_id,
@@ -171,9 +182,25 @@ async def process_verified_provider_webhook(
     if tx is None:
         wh_row.processing_status = "FAILED"
         wh_row.error_message = "Internal transaction not found for provider_reference"
+        wh_row.last_error_at = now
         wh_row.processed_at = now
         await session.flush()
         raise NotFoundError("TRANSACTION_NOT_FOUND", "No matching internal transaction for webhook.")
+
+    if payload_op_type and payload_op_type != tx.tx_type:
+        wh_row.processing_status = "REJECTED_OPERATION_MISMATCH"
+        wh_row.error_message = (
+            f"Webhook operation_type mismatch: payload={payload_op_type}, expected={tx.tx_type}"
+        )
+        wh_row.last_error_at = now
+        wh_row.processed_at = now
+        await session.flush()
+        return {
+            "status": "REJECTED_OPERATION_MISMATCH",
+            "provider_event_id": provider_event_id,
+            "transaction_id": str(tx.id),
+            "error": wh_row.error_message,
+        }
 
     payload_amt = payload.get("amount_minor")
     payload_curr = str(payload.get("currency", "")).upper()
@@ -188,6 +215,7 @@ async def process_verified_provider_webhook(
             f"Webhook amount/currency mismatch: payload=({payload_amt}, {payload_curr}) "
             f"expected=({tx.amount_minor}, {tx.currency})"
         )
+        wh_row.last_error_at = now
         wh_row.processed_at = now
         await session.flush()
         return {
@@ -217,6 +245,7 @@ async def process_verified_provider_webhook(
     except StateTransitionError as exc:
         wh_row.processing_status = "REJECTED_TRANSITION"
         wh_row.error_message = exc.message
+        wh_row.last_error_at = datetime.now(UTC)
         wh_row.processed_at = datetime.now(UTC)
         await session.flush()
         return {

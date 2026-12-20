@@ -21,46 +21,60 @@ export class ApiError extends Error {
   }
 }
 
-const STORAGE_ACCESS = "nexora_access_token";
-const STORAGE_REFRESH = "nexora_refresh_token";
+const CSRF_COOKIE_NAME = "nexora_csrf";
 
-export function getStoredTokens() {
-  return {
-    accessToken: localStorage.getItem(STORAGE_ACCESS),
-    refreshToken: localStorage.getItem(STORAGE_REFRESH),
-  };
+// Keep short-lived access tokens exclusively in memory; refresh tokens remain inside HttpOnly cookies.
+let inMemoryAccessToken: string | null = null;
+
+export function getCookieValue(name: string): string | null {
+  if (typeof document === "undefined") return null;
+  const prefix = `${encodeURIComponent(name)}=`;
+  const parts = document.cookie.split(";");
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return null;
 }
 
-export function setStoredTokens(accessToken: string, refreshToken: string) {
-  localStorage.setItem(STORAGE_ACCESS, accessToken);
-  localStorage.setItem(STORAGE_REFRESH, refreshToken);
+export function getAccessToken(): string | null {
+  return inMemoryAccessToken;
 }
 
-export function clearStoredTokens() {
-  localStorage.removeItem(STORAGE_ACCESS);
-  localStorage.removeItem(STORAGE_REFRESH);
+export function setAccessToken(accessToken: string | null): void {
+  inMemoryAccessToken = accessToken;
+}
+
+export function clearSessionState(): void {
+  inMemoryAccessToken = null;
 }
 
 let refreshPromise: Promise<string | null> | null = null;
 
-async function attemptTokenRefresh(): Promise<string | null> {
+export async function attemptTokenRefresh(): Promise<string | null> {
   if (refreshPromise) return refreshPromise;
-  const { refreshToken } = getStoredTokens();
-  if (!refreshToken) return null;
+  const csrf = getCookieValue(CSRF_COOKIE_NAME);
+  if (!csrf) return null;
 
   refreshPromise = (async () => {
     try {
       const resp = await fetch(`${API_BASE}/auth/refresh`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: refreshToken }),
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+        },
+        body: JSON.stringify({}),
       });
       if (!resp.ok) {
-        clearStoredTokens();
+        clearSessionState();
         return null;
       }
       const data = await resp.json();
-      setStoredTokens(data.access_token, data.refresh_token);
+      setAccessToken(data.access_token as string);
       return data.access_token as string;
     } catch {
       return null;
@@ -89,13 +103,15 @@ export async function apiRequest<T>(
     if (!skipAuth && token) h["Authorization"] = `Bearer ${token}`;
     if (idempotencyKey) h["Idempotency-Key"] = idempotencyKey;
     if (stepUpToken) h["X-Step-Up-Token"] = stepUpToken;
+    const csrf = getCookieValue(CSRF_COOKIE_NAME);
+    if (csrf) h["X-CSRF-Token"] = csrf;
     return h;
   };
 
-  let { accessToken } = getStoredTokens();
   let resp = await fetch(`${API_BASE}${path}`, {
     method,
-    headers: buildHeaders(accessToken),
+    credentials: "include",
+    headers: buildHeaders(inMemoryAccessToken),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
@@ -104,6 +120,7 @@ export async function apiRequest<T>(
     if (newAccess) {
       resp = await fetch(`${API_BASE}${path}`, {
         method,
+        credentials: "include",
         headers: buildHeaders(newAccess),
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
@@ -135,9 +152,9 @@ export async function apiRequest<T>(
 }
 
 export async function downloadProtectedFile(path: string, filename: string) {
-  const { accessToken } = getStoredTokens();
   const resp = await fetch(`${API_BASE}${path}`, {
-    headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+    credentials: "include",
+    headers: inMemoryAccessToken ? { Authorization: `Bearer ${inMemoryAccessToken}` } : {},
   });
   if (!resp.ok) {
     throw new ApiError(resp.status, "DOWNLOAD_FAILED", "Could not download file.");

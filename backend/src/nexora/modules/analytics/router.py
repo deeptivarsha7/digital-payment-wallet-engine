@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -58,7 +59,7 @@ async def get_spending_summary(
         )
         .group_by(LedgerTransaction.category)
     )
-    by_cat = {}
+    by_cat: dict[str, dict[str, Any]] = {}
     total_spent = 0
     for cat, total, cnt in res.all():
         amt = int(total)
@@ -78,7 +79,7 @@ async def get_spending_summary(
     )
     budgets = []
     for b in b_res.scalars().all():
-        spent = by_cat.get(b.category, {}).get("spent_minor", 0)
+        spent = int(by_cat.get(b.category, {}).get("spent_minor", 0))
         pct = round((spent / b.monthly_limit_minor) * 100, 1) if b.monthly_limit_minor else 0.0
         budgets.append(
             {

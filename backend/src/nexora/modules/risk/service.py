@@ -54,8 +54,18 @@ async def evaluate_outgoing_risk(
         score = 100
         decision = RiskDecision.REJECT
 
-    # Rule 2 & 3: Configured transaction, daily, and monthly limits
-    limits = await session.get(TransactionLimit, wallet.id)
+    # Rule 2 & 3: Lock wallet limit row FOR UPDATE before reading daily/monthly expenditure
+    # so concurrent outgoing requests against the same wallet cannot race past spending limits.
+    limits_res = await session.execute(
+        select(TransactionLimit)
+        .where(TransactionLimit.wallet_id == wallet.id)
+        .with_for_update()
+    )
+    limits = limits_res.scalar_one_or_none()
+    if limits is None:
+        # Defensive serialization lock when a custom wallet lacks a limit row
+        await session.execute(select(Wallet.id).where(Wallet.id == wallet.id).with_for_update())
+
     if limits is not None and decision != RiskDecision.REJECT:
         if amount_minor > limits.per_transaction_limit_minor:
             reason_codes.append("PER_TRANSACTION_LIMIT_EXCEEDED")
@@ -75,10 +85,15 @@ async def evaluate_outgoing_risk(
             TransactionStatus.PENDING.value,
             TransactionStatus.PROCESSING.value,
             TransactionStatus.UNKNOWN.value,
+            TransactionStatus.PARTIALLY_REFUNDED.value,
+        )
+        net_spent_expr = func.coalesce(
+            func.sum(LedgerTransaction.amount_minor - LedgerTransaction.refunded_amount_minor),
+            0,
         )
 
         daily_sum_res = await session.execute(
-            select(func.coalesce(func.sum(LedgerTransaction.amount_minor), 0)).where(
+            select(net_spent_expr).where(
                 LedgerTransaction.source_wallet_id == wallet.id,
                 LedgerTransaction.tx_type.in_(outgoing_types),
                 LedgerTransaction.status.in_(counted_statuses),
@@ -92,7 +107,7 @@ async def evaluate_outgoing_risk(
             decision = RiskDecision.REJECT
 
         monthly_sum_res = await session.execute(
-            select(func.coalesce(func.sum(LedgerTransaction.amount_minor), 0)).where(
+            select(net_spent_expr).where(
                 LedgerTransaction.source_wallet_id == wallet.id,
                 LedgerTransaction.tx_type.in_(outgoing_types),
                 LedgerTransaction.status.in_(counted_statuses),

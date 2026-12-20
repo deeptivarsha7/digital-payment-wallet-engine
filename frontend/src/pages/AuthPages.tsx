@@ -93,7 +93,7 @@ const PasswordField: React.FC<PasswordFieldProps> = ({
 };
 
 export const LoginPage: React.FC = () => {
-  const { loginWithTokens } = useAuth();
+  const { loginWithSession } = useAuth();
   const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -110,7 +110,6 @@ export const LoginPage: React.FC = () => {
       const res = await apiRequest<{
         user: UserProfile;
         access_token: string;
-        refresh_token: string;
       }>("/auth/login", {
         method: "POST",
         skipAuth: true,
@@ -121,7 +120,7 @@ export const LoginPage: React.FC = () => {
           device_name: "NexaPay Web",
         },
       });
-      await loginWithTokens(res.access_token, res.refresh_token, res.user);
+      await loginWithSession(res.access_token, res.user);
       navigate(res.user.role.includes("ADMIN") ? "/admin" : "/dashboard");
     } catch (err) {
       if (err instanceof ApiError) {
@@ -232,7 +231,7 @@ export const LoginPage: React.FC = () => {
 };
 
 export const RegisterPage: React.FC = () => {
-  const { loginWithTokens } = useAuth();
+  const { loginWithSession } = useAuth();
   const navigate = useNavigate();
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
@@ -257,7 +256,6 @@ export const RegisterPage: React.FC = () => {
       const res = await apiRequest<{
         user: UserProfile;
         access_token: string;
-        refresh_token: string;
         dev_verification_otps?: { email_otp: string; phone_otp: string };
       }>("/auth/register", {
         method: "POST",
@@ -267,7 +265,7 @@ export const RegisterPage: React.FC = () => {
       if (res.dev_verification_otps) {
         sessionStorage.setItem("nexora_dev_otps", JSON.stringify(res.dev_verification_otps));
       }
-      await loginWithTokens(res.access_token, res.refresh_token, res.user);
+      await loginWithSession(res.access_token, res.user);
       navigate("/dashboard");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Registration failed.");

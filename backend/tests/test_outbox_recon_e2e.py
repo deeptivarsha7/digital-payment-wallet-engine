@@ -8,10 +8,15 @@ from sqlalchemy import func, select, update
 
 from nexora.core.database import get_session_factory
 from nexora.modules.idempotency.models import IdempotencyRecord
+from nexora.modules.idempotency.service import acquire_idempotency
+from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.notification.models import Notification
 from nexora.modules.outbox.models import OutboxEvent
 from nexora.modules.outbox.worker import flush_outbox_batch, handle_event_idempotently, outbox_dispatcher
+from nexora.modules.provider_sim.models import ProviderTransaction
+from nexora.modules.reconciliation.service import recover_stuck_unknown_transactions
 from nexora.modules.user.models import User
+from nexora.modules.wallet.models import TransactionHold
 from tests.conftest import fund_wallet_instant, register_and_login
 
 
@@ -66,6 +71,16 @@ async def test_outbox_survives_kafka_outage_and_idempotent_consumer_dedup(client
         after_count = int((await db.execute(select(func.count(Notification.id)))).scalar_one())
         assert newly_processed is False
         assert after_count == before_count
+
+        # Verify expired outbox lease recovery: simulate crashed worker holding PROCESSING + expired lease
+        ev.status = "PROCESSING"
+        ev.locked_by = "crashed-worker-99"
+        ev.lease_expires_at = datetime.now(UTC) - timedelta(minutes=2)
+        await db.commit()
+
+    rec_res = await flush_outbox_batch()
+    assert rec_res["recovered_leases"] >= 1
+    assert rec_res["published"] >= 1
 
 
 @pytest.mark.asyncio
@@ -247,8 +262,17 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
     assert rev_fail.status_code == 409
     assert rev_fail.json()["error"]["code"] == "INSUFFICIENT_FUNDS"
 
-    # Expired idempotency record purge endpoint removes only expired rows
+    # Financial idempotency keys default to 90-day retention; IN_PROGRESS rows are never purged
     async with factory() as db:
+        fin_idem = await acquire_idempotency(
+            db,
+            user_id=uuid.UUID(ua["user"]["id"]),
+            operation="TRANSFER",
+            idempotency_key=f"ret-check-{uuid.uuid4()}",
+            payload={"x": 1},
+            operation_category="FINANCIAL",
+        )
+        assert fin_idem.record.expires_at > datetime.now(UTC) + timedelta(days=80)
         await db.execute(
             update(IdempotencyRecord)
             .where(IdempotencyRecord.operation == "WALLET_FUNDING")
@@ -262,3 +286,51 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
     )
     assert purge_res.status_code == 200
     assert purge_res.json()["purged_count"] >= 1
+
+    # Verify IN_PROGRESS financial idempotency record was NOT purged even with purge endpoint
+    async with factory() as db:
+        in_prog = (
+            await db.execute(
+                select(IdempotencyRecord).where(IdempotencyRecord.status == "IN_PROGRESS")
+            )
+        ).scalars().first()
+        assert in_prog is not None
+
+    # Stuck UNKNOWN recovery: PENDING withdrawal hold is NEVER released solely on elapsed time,
+    # whereas confirmed FAILED provider state releases the hold cleanly.
+    wdr_timeout = await client.post(
+        "/api/v1/withdrawals",
+        headers={"Authorization": f"Bearer {ub['access_token']}", "Idempotency-Key": str(uuid.uuid4())},
+        json={"amount_minor": 10_000, "currency": "INR", "sim_mode": "TIMEOUT"},
+    )
+    assert wdr_timeout.status_code == 201
+    tx_to_id = uuid.UUID(wdr_timeout.json()["transaction_id"])
+    pref = wdr_timeout.json()["provider_reference"]
+
+    async with factory() as db:
+        tx_obj = await db.get(LedgerTransaction, tx_to_id)
+        assert tx_obj is not None
+        tx_obj.status = "UNKNOWN"
+        tx_obj.updated_at = datetime.now(UTC) - timedelta(minutes=15)
+        await db.commit()
+
+        still = await recover_stuck_unknown_transactions(db, older_than_minutes=5)
+        await db.commit()
+        assert still["still_pending"] >= 1
+        hold_row = (
+            await db.execute(select(TransactionHold).where(TransactionHold.transaction_id == tx_to_id))
+        ).scalar_one()
+        assert hold_row.status == "ACTIVE"
+
+        # Now provider settles as FAILED -> stuck recovery releases hold cleanly
+        ptx_row = (
+            await db.execute(select(ProviderTransaction).where(ProviderTransaction.provider_reference == pref))
+        ).scalar_one()
+        ptx_row.status = "FAILED"
+        await db.commit()
+
+        recovered = await recover_stuck_unknown_transactions(db, older_than_minutes=5)
+        await db.commit()
+        assert recovered["failed_released"] == 1
+        await db.refresh(hold_row)
+        assert hold_row.status == "RELEASED"

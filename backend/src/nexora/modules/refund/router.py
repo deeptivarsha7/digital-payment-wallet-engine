@@ -3,7 +3,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db, get_session_factory, run_with_deadlock_retry
@@ -49,7 +49,7 @@ async def list_refunds(
             .where(
                 or_(
                     Refund.initiated_by_user_id == auth.user.id,
-                    Refund.original_transaction_id.in_(tx_ids) if tx_ids else False,
+                    Refund.original_transaction_id.in_(tx_ids) if tx_ids else false(),
                 )
             )
             .order_by(Refund.created_at.desc())

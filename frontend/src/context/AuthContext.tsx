@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { apiRequest, clearStoredTokens, getStoredTokens, setStoredTokens } from "../services/api";
+import { apiRequest, attemptTokenRefresh, clearSessionState, getAccessToken, setAccessToken } from "../services/api";
 import type { NotificationItem, UserProfile, Wallet } from "../types";
 
 interface AuthContextValue {
@@ -10,7 +10,7 @@ interface AuthContextValue {
   wsConnected: boolean;
   loading: boolean;
   refreshAll: () => Promise<void>;
-  loginWithTokens: (access: string, refresh: string, user: UserProfile) => Promise<void>;
+  loginWithSession: (access: string, user: UserProfile) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -25,8 +25,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState(true);
 
   const refreshAll = useCallback(async () => {
-    const { accessToken } = getStoredTokens();
-    if (!accessToken) {
+    let token = getAccessToken();
+    if (!token) {
+      token = await attemptTokenRefresh();
+    }
+    if (!token) {
       setUser(null);
       setWallets([]);
       setNotifications([]);
@@ -45,7 +48,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setNotifications(nResp.items);
       setUnreadCount(nResp.unread_count);
     } catch {
-      clearStoredTokens();
+      clearSessionState();
       setUser(null);
     } finally {
       setLoading(false);
@@ -61,48 +64,52 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setWsConnected(false);
       return;
     }
-    const { accessToken } = getStoredTokens();
-    if (!accessToken) return;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${window.location.host}/ws/notifications?token=${encodeURIComponent(accessToken)}`;
+    let cancelled = false;
     let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => setWsConnected(true);
-      ws.onclose = () => setWsConnected(false);
-      ws.onmessage = (ev) => {
-        try {
-          const data = JSON.parse(ev.data);
-          if (data.type === "NOTIFICATION") {
-            setNotifications((prev) => [
-              {
-                id: data.id,
-                title: data.title,
-                message: data.message,
-                category: data.category,
-                severity: data.severity,
-                is_read: false,
-                created_at: data.created_at,
-              },
-              ...prev,
-            ]);
-            setUnreadCount((c) => c + 1);
-            refreshAll();
+    (async () => {
+      try {
+        const { ticket } = await apiRequest<{ ticket: string }>("/auth/ws-ticket", { method: "POST" });
+        if (cancelled) return;
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsUrl = `${proto}//${window.location.host}/ws/notifications?ticket=${encodeURIComponent(ticket)}`;
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => setWsConnected(true);
+        ws.onclose = () => setWsConnected(false);
+        ws.onmessage = (ev) => {
+          try {
+            const data = JSON.parse(ev.data);
+            if (data.type === "NOTIFICATION") {
+              setNotifications((prev) => [
+                {
+                  id: data.id,
+                  title: data.title,
+                  message: data.message,
+                  category: data.category,
+                  severity: data.severity,
+                  is_read: false,
+                  created_at: data.created_at,
+                },
+                ...prev,
+              ]);
+              setUnreadCount((c) => c + 1);
+              refreshAll();
+            }
+          } catch {
+            // ignore heartbeat text
           }
-        } catch {
-          // ignore heartbeat text
-        }
-      };
-    } catch {
-      setWsConnected(false);
-    }
+        };
+      } catch {
+        setWsConnected(false);
+      }
+    })();
     return () => {
+      cancelled = true;
       if (ws) ws.close();
     };
   }, [user, refreshAll]);
 
-  const loginWithTokens = async (access: string, refresh: string, profile: UserProfile) => {
-    setStoredTokens(access, refresh);
+  const loginWithSession = async (access: string, profile: UserProfile) => {
+    setAccessToken(access);
     setUser(profile);
     await refreshAll();
   };
@@ -113,7 +120,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // ignore if token already expired
     }
-    clearStoredTokens();
+    clearSessionState();
     setUser(null);
     setWallets([]);
     setNotifications([]);
@@ -130,7 +137,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         wsConnected,
         loading,
         refreshAll,
-        loginWithTokens,
+        loginWithSession,
         logout,
       }}
     >

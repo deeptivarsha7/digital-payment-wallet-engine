@@ -31,7 +31,7 @@ sequenceDiagram
     participant API as FastAPI + Risk Engine
     participant PG as PostgreSQL 18 (READ COMMITTED)
     participant TRG as Deferred DB Triggers
-    participant OB as Outbox Worker
+    participant OB as Claim/Lease Outbox Worker
 
     C->>API: POST /api/v1/transfers (recipient, amount_minor, Idempotency-Key)
     API->>PG: BEGIN TX + INSERT INTO idempotency_records ON CONFLICT DO NOTHING
@@ -39,7 +39,7 @@ sequenceDiagram
         PG-->>API: Existing row (lock FOR UPDATE) & compare SHA-256 request_hash
         API-->>C: Return stored 201 replay (or 422 on payload mismatch)
     else Newly Claimed Key (IN_PROGRESS)
-        API->>API: Validate recipient, wallets & Risk Engine (428 if step-up needed)
+        API->>PG: SELECT ... FROM transaction_limits WHERE wallet_id=:src FOR UPDATE + check limits
         API->>PG: SELECT ... FROM wallet_balances WHERE account_id IN (...) ORDER BY account_id ASC FOR UPDATE
         PG-->>API: Locked WALLET_AVAILABLE projections
         API->>API: Check balance_minor >= amount_minor (409 Insufficient Funds if not)
@@ -48,7 +48,8 @@ sequenceDiagram
         API->>TRG: COMMIT TX (runs deferred balanced-entry, currency & posted-tx triggers)
         TRG-->>API: Commit succeeds atomically
         API-->>C: 201 Created (transaction_id, reference)
-        OB->>PG: Poll SKIP LOCKED & push TRANSFER_COMPLETED idempotently
+        OB->>PG: Tx1: Claim SKIP LOCKED + lease (commit, releasing DB locks before Kafka I/O)
+        OB->>PG: Tx2: Mark PUBLISHED/RETRYING & push notifications idempotently
     end
 ```
 
@@ -59,8 +60,8 @@ sequenceDiagram
 2. **PostgreSQL Commit-Time Constraint Enforcement**:
    - `trg_verify_balanced_ledger_tx` (`DEFERRABLE INITIALLY DEFERRED` on `ledger_entries`): verifies `>= 2` entries, matching entry/account/transaction currency, and `SUM(DEBIT) == SUM(CREDIT)`.
    - `trg_verify_posted_tx_has_entries` (`DEFERRABLE INITIALLY DEFERRED` on `ledger_transactions`): rejects any `SUCCEEDED`/`PARTIALLY_REFUNDED`/`REFUNDED`/`REVERSED` transaction committed with missing entries.
-   - `trg_immutable_ledger_entries` & `trg_immutable_audit_logs` (`BEFORE UPDATE OR DELETE`): make financial history strictly append-only.
-3. **Isolation Level (`READ COMMITTED` + Deterministic Row Locking)**: Uses PostgreSQL's `READ COMMITTED` paired with explicit sorted `SELECT ... FOR UPDATE` locks (`ORDER BY account_id ASC`) across participating accounts and bounded retry handling on SQLSTATE `40P01` / `40001` (`run_with_deadlock_retry`), avoiding unnecessary serialization aborts while guaranteeing strict serializability on account balance mutations.
-4. **Atomic Idempotency Reservation**: `acquire_idempotency` inserts `IN_PROGRESS` via `ON CONFLICT DO NOTHING` **before** running domain logic inside the transaction, locks existing rows on conflict to inspect `request_hash` (`422` on mismatch) or replay cached results, and exposes periodic cleanup (`purge_expired_idempotency_records`) for expired rows.
-5. **Reversal & Spent-Money Policy (`HTTP 409`)**: Full and multiple partial refunds (`POST /api/v1/refunds` and `POST /api/v1/admin/transactions/{id}/reverse`) issue immutable compensating entries against the original transaction under row-level transaction lock (`FOR UPDATE`), capping cumulative refunds at `amount_minor`. If the recipient has already spent the funds (`balance_minor < refund_amount` under `allow_negative=false`), the reversal rejects deterministically with **HTTP 409 (`INSUFFICIENT_FUNDS`)** and records the rejected attempt in `audit_logs`.
-6. **Provider Webhook Integrity & Full Reconciliation**: Webhooks require fresh `X-Nexora-Timestamp`, valid constant-time `HMAC-SHA256(timestamp + "." + raw_body)`, unique `provider_event_id`, valid FSM transition, and matching `amount_minor` + `currency` (`409 REJECTED_AMOUNT_MISMATCH` if tampered). Reconciliation verifies external provider records **and** internal per-currency zero-sum invariants, ledger-vs-projection consistency across all accounts, and zero negative user wallet balances.
+   - `trg_immutable_ledger_entries`, `trg_immutable_audit_logs` (`BEFORE UPDATE OR DELETE`) & `trg_no_truncate_*` (`BEFORE TRUNCATE`): make financial history strictly append-only alongside `REVOKE UPDATE, DELETE, TRUNCATE ... FROM PUBLIC` and `10^14` upper-bound `CHECK` constraints.
+3. **Isolation Level (`READ COMMITTED` + Serialized Limit & Account Locks)**: Uses PostgreSQL's `READ COMMITTED` paired with deterministic row locking (`TransactionLimit FOR UPDATE` before spend aggregation -> ascending `WalletBalance` locks by `account_id ASC`) and bounded retry handling on SQLSTATE `40P01` / `40001`. Rather than claiming global serializability for the whole database, every financial writer follows this identical locking protocol to serialize conflicting account and spending-limit mutations cleanly without `AB -> BA` deadlocks.
+4. **Durable Atomic Idempotency Reservation**: `acquire_idempotency` inserts `IN_PROGRESS` via `ON CONFLICT DO NOTHING` **before** running domain logic, defaults `FINANCIAL` operation keys to `90`-day retention (`STANDARD` keys `24`h), never expires `IN_PROGRESS` keys, and replays stored responses on duplicate retries (`422` on payload mismatch).
+5. **Reversal & Spent-Money Policy (`HTTP 409`)**: Full and multiple partial refunds (`POST /api/v1/refunds` and `POST /api/v1/admin/transactions/{id}/reverse`) lock the original `LedgerTransaction` `FOR UPDATE` and issue immutable compensating entries against the original transaction, capping cumulative refunds at `amount_minor`. If the recipient has already spent the funds (`balance_minor < refund_amount` under `allow_negative=false`), the reversal rejects deterministically with **HTTP 409 (`INSUFFICIENT_FUNDS`)** and records the rejected attempt in `audit_logs`.
+6. **Outbox Claim/Lease & Scalable Reconciliation**: The outbox publisher claims batches via `SKIP LOCKED` + lease expiration, commits immediately before Kafka network I/O, finalizes `PUBLISHED`/`RETRYING` in a second short transaction, and recovers expired worker leases automatically. Reconciliation scans provider and ledger records via keyset-paginated batches (`window_hours` / `batch_size`), separates external settlement matching from internal zero-sum/projection audits, and safely resolves stuck `UNKNOWN` states only against confirmed authoritative provider outcomes.

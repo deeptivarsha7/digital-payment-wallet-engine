@@ -18,21 +18,28 @@ from nexora.core.database import dispose_database, get_session_factory
 from nexora.core.logging import configure_logging
 from nexora.modules.idempotency.service import purge_expired_idempotency_records
 from nexora.modules.outbox.worker import flush_outbox_batch
-from nexora.modules.reconciliation.service import run_reconciliation
+from nexora.modules.reconciliation.service import (
+    recover_stuck_unknown_transactions,
+    run_reconciliation,
+)
 
 logger = logging.getLogger("nexora.worker.reconciler")
 
 
-async def run_maintenance_cycle() -> dict:
-    """Execute one complete reconciliation, idempotency expiry cleanup, and outbox flush cycle."""
+async def run_maintenance_cycle(window_hours: int | None = None) -> dict:
+    """Execute stuck UNKNOWN recovery, windowed reconciliation, idempotency expiry cleanup, and outbox flush."""
     factory = get_session_factory()
     async with factory() as session:
-        recon_report = await run_reconciliation(session, triggered_by_user_id=None)
+        unknown_recovery = await recover_stuck_unknown_transactions(session, older_than_minutes=5)
+        recon_report = await run_reconciliation(
+            session, triggered_by_user_id=None, window_hours=window_hours
+        )
         purged_idempotency = await purge_expired_idempotency_records(session)
         await session.commit()
 
     published_outbox = await flush_outbox_batch(limit=100)
     summary = {
+        "unknown_recovery": unknown_recovery,
         "reconciliation": recon_report,
         "purged_expired_idempotency_keys": purged_idempotency,
         "flushed_outbox_events": published_outbox,

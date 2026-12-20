@@ -1,7 +1,8 @@
+import hmac
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,7 +55,65 @@ class LoginRequest(BaseModel):
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str = Field(min_length=10, max_length=256)
+    refresh_token: str | None = Field(default=None, min_length=10, max_length=256)
+
+
+REFRESH_COOKIE_NAME = "nexora_refresh"
+CSRF_COOKIE_NAME = "nexora_csrf"
+
+
+def _set_auth_cookies(
+    response: Response,
+    *,
+    refresh_token: str,
+    csrf_token: str,
+    settings,
+) -> None:
+    is_secure = settings.cookie_secure or settings.app_env.lower() == "production"
+    max_age = settings.refresh_token_expire_days * 86400
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME,
+        value=refresh_token,
+        max_age=max_age,
+        httponly=True,
+        samesite="lax",
+        secure=is_secure,
+        path=f"{settings.api_v1_prefix}/auth",
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_token,
+        max_age=max_age,
+        httponly=False,
+        samesite="lax",
+        secure=is_secure,
+        path="/",
+    )
+
+
+def _clear_auth_cookies(response: Response, settings) -> None:
+    is_secure = settings.cookie_secure or settings.app_env.lower() == "production"
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        path=f"{settings.api_v1_prefix}/auth",
+        httponly=True,
+        samesite="lax",
+        secure=is_secure,
+    )
+    response.delete_cookie(
+        key=CSRF_COOKIE_NAME,
+        path="/",
+        httponly=False,
+        samesite="lax",
+        secure=is_secure,
+    )
+
+
+def _verify_csrf_double_submit(request: Request) -> None:
+    csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
+    csrf_header = request.headers.get("X-CSRF-Token")
+    if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header.strip()):
+        raise AuthorizationError("CSRF_TOKEN_INVALID", "Missing or invalid CSRF protection token.")
 
 
 class VerifyOtpRequest(BaseModel):
@@ -105,6 +164,7 @@ def _user_summary(user: User, mfa_enabled: bool = False) -> dict:
 async def register(
     body: RegisterRequest,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     settings = get_settings()
@@ -197,12 +257,14 @@ async def register(
         session_id=str(sess.id),
         email=user.email,
     )
+    csrf_token = generate_opaque_token(24)
+    _set_auth_cookies(response, refresh_token=raw_refresh, csrf_token=csrf_token, settings=settings)
     resp = {
         "user": _user_summary(user, mfa_enabled=False),
         "default_wallet_id": str(wallet.id),
         "default_wallet_reference": wallet.wallet_reference,
         "access_token": access_token,
-        "refresh_token": raw_refresh,
+        "csrf_token": csrf_token,
         "token_type": "bearer",
         "expires_in": settings.access_token_expire_minutes * 60,
     }
@@ -215,6 +277,7 @@ async def register(
 async def login(
     body: LoginRequest,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     settings = get_settings()
@@ -314,10 +377,12 @@ async def login(
         session_id=str(sess.id),
         email=user.email,
     )
+    csrf_token = generate_opaque_token(24)
+    _set_auth_cookies(response, refresh_token=raw_refresh, csrf_token=csrf_token, settings=settings)
     return {
         "user": _user_summary(user, mfa_enabled=cred.mfa_enabled),
         "access_token": access_token,
-        "refresh_token": raw_refresh,
+        "csrf_token": csrf_token,
         "token_type": "bearer",
         "expires_in": settings.access_token_expire_minutes * 60,
     }
@@ -325,13 +390,25 @@ async def login(
 
 @router.post("/refresh")
 async def refresh_session(
-    body: RefreshRequest,
     request: Request,
+    response: Response,
+    body: RefreshRequest | None = None,
     db: AsyncSession = Depends(get_db),
 ):
     settings = get_settings()
-    token_hash = hash_token(body.refresh_token.strip())
-    res = await db.execute(select(UserSession).where(UserSession.refresh_token_hash == token_hash))
+    cookie_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if cookie_token:
+        _verify_csrf_double_submit(request)
+        raw_refresh_input = cookie_token.strip()
+    elif body and body.refresh_token:
+        raw_refresh_input = body.refresh_token.strip()
+    else:
+        raise AuthenticationError("MISSING_REFRESH_TOKEN", "Refresh session cookie is required.")
+
+    token_hash = hash_token(raw_refresh_input)
+    res = await db.execute(
+        select(UserSession).where(UserSession.refresh_token_hash == token_hash).with_for_update()
+    )
     sess = res.scalar_one_or_none()
     if sess is None:
         raise AuthenticationError("INVALID_REFRESH_TOKEN", "Refresh token is invalid.")
@@ -355,19 +432,21 @@ async def refresh_session(
             ip_address=request.client.host if request.client else None,
         )
         await db.commit()
+        _clear_auth_cookies(response, settings)
         raise AuthenticationError("TOKEN_REUSE_DETECTED", "Session family revoked due to token reuse.")
 
     if sess.expires_at <= now:
         sess.is_revoked = True
         sess.revoked_reason = "EXPIRED"
         await db.commit()
+        _clear_auth_cookies(response, settings)
         raise AuthenticationError("REFRESH_TOKEN_EXPIRED", "Refresh token expired.")
 
     user = await db.get(User, sess.user_id)
     if user is None or user.status != UserStatus.ACTIVE.value:
         raise AuthenticationError("ACCOUNT_UNAVAILABLE", "User account is not active.")
 
-    # Rotate refresh token atomically (revoke old row, create child row in same family)
+    # Rotate refresh token atomically under row lock (revoke old row, create child row in same family)
     sess.is_revoked = True
     sess.revoked_reason = "ROTATED"
 
@@ -391,9 +470,11 @@ async def refresh_session(
         session_id=str(new_sess.id),
         email=user.email,
     )
+    csrf_token = generate_opaque_token(24)
+    _set_auth_cookies(response, refresh_token=new_refresh, csrf_token=csrf_token, settings=settings)
     return {
         "access_token": access_token,
-        "refresh_token": new_refresh,
+        "csrf_token": csrf_token,
         "token_type": "bearer",
         "expires_in": settings.access_token_expire_minutes * 60,
     }
@@ -401,9 +482,14 @@ async def refresh_session(
 
 @router.post("/logout")
 async def logout(
+    request: Request,
+    response: Response,
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    settings = get_settings()
+    if request.cookies.get(REFRESH_COOKIE_NAME):
+        _verify_csrf_double_submit(request)
     sess = await db.get(UserSession, auth.session.id)
     if sess is not None:
         sess.is_revoked = True
@@ -418,7 +504,22 @@ async def logout(
         ip_address=auth.ip_address,
     )
     await db.commit()
+    _clear_auth_cookies(response, settings)
     return {"status": "logged_out"}
+
+
+@router.post("/ws-ticket")
+async def issue_websocket_ticket(
+    auth: AuthContext = Depends(get_current_auth),
+):
+    """Issue a short-lived, single-use WebSocket ticket so JWTs never appear in URL query strings."""
+    settings = get_settings()
+    ticket = await rate_limiter.issue_ws_ticket(
+        user_id=str(auth.user.id),
+        session_id=str(auth.session.id),
+        ttl_seconds=settings.ws_ticket_ttl_seconds,
+    )
+    return {"ticket": ticket, "expires_in": settings.ws_ticket_ttl_seconds}
 
 
 @router.post("/verify-otp")

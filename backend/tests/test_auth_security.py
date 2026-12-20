@@ -1,4 +1,5 @@
 """Security tests: Auth, Refresh Token Rotation/Reuse, Lockout, MFA, IDOR, RBAC, Forged Webhooks."""
+import asyncio
 import uuid
 
 import pyotp
@@ -7,6 +8,7 @@ from httpx import AsyncClient
 from sqlalchemy import update
 
 from nexora.core.database import get_session_factory
+from nexora.core.rate_limit import rate_limiter
 from nexora.modules.user.models import User
 from tests.conftest import register_and_login
 
@@ -16,25 +18,111 @@ async def test_auth_refresh_rotation_and_reuse_revokes_family(client: AsyncClien
     reg = await register_and_login(
         client, email="alice.sec@nexora.dev", phone="+919111111111", full_name="Alice Sec"
     )
-    rt1 = reg["refresh_token"]
+    assert "refresh_token" not in reg  # Refresh credentials never exposed to browser JS
     at1 = reg["access_token"]
+    rt1_cookie = client.cookies.get("nexora_refresh")
+    csrf1 = client.cookies.get("nexora_csrf")
+    assert rt1_cookie is not None and csrf1 is not None
 
-    r1 = await client.post("/api/v1/auth/refresh", json={"refresh_token": rt1})
+    # Missing CSRF token on cookie refresh must be rejected
+    bad_csrf = await client.post("/api/v1/auth/refresh")
+    assert bad_csrf.status_code == 403
+    assert bad_csrf.json()["error"]["code"] == "CSRF_TOKEN_INVALID"
+
+    r1 = await client.post("/api/v1/auth/refresh", headers={"X-CSRF-Token": csrf1})
     assert r1.status_code == 200
-    rt2 = r1.json()["refresh_token"]
+    assert "refresh_token" not in r1.json()
+    rt2_cookie = client.cookies.get("nexora_refresh")
+    csrf2 = client.cookies.get("nexora_csrf")
     at2 = r1.json()["access_token"]
-    assert rt2 != rt1
+    assert rt2_cookie is not None and rt2_cookie != rt1_cookie
 
-    replay = await client.post("/api/v1/auth/refresh", json={"refresh_token": rt1})
+    # Replay of already-rotated cookie triggers reuse detection & family revocation
+    replay = await client.post(
+        "/api/v1/auth/refresh",
+        headers={
+            "X-CSRF-Token": csrf1,
+            "Cookie": f"nexora_refresh={rt1_cookie}; nexora_csrf={csrf1}",
+        },
+    )
     assert replay.status_code == 401
     assert replay.json()["error"]["code"] == "TOKEN_REUSE_DETECTED"
 
-    r2 = await client.post("/api/v1/auth/refresh", json={"refresh_token": rt2})
+    # Follow-up refresh with child cookie rt2 now fails because whole family is revoked
+    r2 = await client.post(
+        "/api/v1/auth/refresh",
+        headers={
+            "X-CSRF-Token": csrf2,
+            "Cookie": f"nexora_refresh={rt2_cookie}; nexora_csrf={csrf2}",
+        },
+    )
     assert r2.status_code == 401
     me = await client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {at2}"})
     assert me.status_code == 401
     me1 = await client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {at1}"})
     assert me1.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refresh_rotation_and_security_bindings(client: AsyncClient):
+    u = await register_and_login(
+        client, email="multitab@nexora.dev", phone="+919111111199", full_name="Multi Tab"
+    )
+    at_s1 = u["access_token"]
+    rt_cookie = client.cookies.get("nexora_refresh")
+    csrf = client.cookies.get("nexora_csrf")
+    assert rt_cookie and csrf
+
+    # Session 2 login for step-up session-binding test
+    login_s2 = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "multitab@nexora.dev", "password": "StrongPass@123", "device_name": "Tab 2"},
+    )
+    assert login_s2.status_code == 200
+    at_s2 = login_s2.json()["access_token"]
+
+    # Step-up token obtained in Session 1 must fail when presented on Session 2
+    step_s1 = await client.post(
+        "/api/v1/auth/step-up",
+        headers={"Authorization": f"Bearer {at_s1}"},
+        json={"password": "StrongPass@123"},
+    )
+    assert step_s1.status_code == 200
+    cross_sess = await client.get(
+        "/api/v1/users/me",
+        headers={
+            "Authorization": f"Bearer {at_s2}",
+            "X-Step-Up-Token": step_s1.json()["step_up_token"],
+        },
+    )
+    assert cross_sess.status_code == 401
+    assert cross_sess.json()["error"]["code"] == "STEP_UP_SESSION_MISMATCH"
+
+    # WebSocket single-use ticket: issued via auth API, consumed once, replay rejected
+    ws_tkt_res = await client.post(
+        "/api/v1/auth/ws-ticket",
+        headers={"Authorization": f"Bearer {at_s1}"},
+    )
+    assert ws_tkt_res.status_code == 200
+    tkt = ws_tkt_res.json()["ticket"]
+    consumed = await rate_limiter.consume_ws_ticket(tkt)
+    assert consumed is not None and consumed["user_id"] == u["user"]["id"]
+    assert await rate_limiter.consume_ws_ticket(tkt) is None
+
+    # Concurrent multi-tab refresh with the exact same refresh token: strictly 1 winner
+    async def _try_refresh():
+        return await client.post(
+            "/api/v1/auth/refresh",
+            headers={
+                "X-CSRF-Token": csrf,
+                "Cookie": f"nexora_refresh={rt_cookie}; nexora_csrf={csrf}",
+            },
+        )
+
+    results = await asyncio.gather(*[_try_refresh() for _ in range(5)])
+    codes = [r.status_code for r in results]
+    assert codes.count(200) == 1
+    assert codes.count(401) == 4
 
 
 @pytest.mark.asyncio

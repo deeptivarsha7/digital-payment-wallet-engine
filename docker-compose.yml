@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     container_name: nexora-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nexora}
@@ -9,7 +9,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - nexora_pgdata:/var/lib/postgresql/data
+      - nexora_pgdata:/var/lib/postgresql
       - ./infrastructure/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U nexora -d nexora_wallet"]
@@ -78,8 +78,9 @@ services:
       REDIS_URL: redis://redis:6379/0
       KAFKA_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-32-byte-secret}
-      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:-change-me-webhook-secret}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set strong random JWT_SECRET_KEY (>=32 chars) in .env}
+      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:?Set strong random PROVIDER_WEBHOOK_SECRET (>=32 chars) in .env}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       CORS_ORIGINS: '["http://localhost:5173","http://localhost:80"]'
     ports:
       - "8000:8000"
@@ -107,8 +108,8 @@ services:
       ENABLE_DEV_OTP_ECHO: "false"
       DATABASE_URL: postgresql+asyncpg://nexora:nexora_dev_pass@postgres:5432/nexora_wallet
       DATABASE_SYNC_URL: postgresql+psycopg://nexora:nexora_dev_pass@postgres:5432/nexora_wallet
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-32-byte-secret}
-      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:-change-me-webhook-secret}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set strong random JWT_SECRET_KEY (>=32 chars) in .env}
+      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:?Set strong random PROVIDER_WEBHOOK_SECRET (>=32 chars) in .env}
     command: ["python", "-m", "nexora.workers.reconciler", "--interval", "3600"]
 
   frontend:

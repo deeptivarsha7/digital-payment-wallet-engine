@@ -70,6 +70,7 @@ async def execute_p2p_transfer(
     if recipient_id is not None:
         recipient = await session.get(User, recipient_id)
     else:
+        assert recipient_email is not None
         res = await session.execute(select(User).where(User.email == recipient_email.strip().lower()))
         recipient = res.scalar_one_or_none()
 

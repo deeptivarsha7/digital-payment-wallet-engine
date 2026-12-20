@@ -1,8 +1,8 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.enums import (
@@ -28,8 +28,13 @@ async def run_reconciliation(
     session: AsyncSession,
     *,
     triggered_by_user_id: uuid.UUID | None,
+    window_hours: int | None = None,
+    batch_size: int = 500,
 ) -> dict[str, Any]:
-    """Compare external provider records against internal ledger transactions and detect discrepancies."""
+    """
+    Compare external provider records against internal ledger transactions using keyset
+    pagination and optional time-windowing, then verify internal ledger & projection invariants.
+    """
     run = ReconciliationRun(
         triggered_by_user_id=triggered_by_user_id,
         status="RUNNING",
@@ -37,129 +42,215 @@ async def run_reconciliation(
     session.add(run)
     await session.flush()
 
-    provider_rows = (
-        await session.execute(select(ProviderTransaction).order_by(ProviderTransaction.created_at.asc()))
-    ).scalars().all()
-
-    internal_rows = (
-        await session.execute(
-            select(LedgerTransaction).where(
-                LedgerTransaction.tx_type.in_(
-                    [TransactionType.FUNDING.value, TransactionType.WITHDRAWAL.value]
-                ),
-                LedgerTransaction.external_reference.is_not(None),
-            )
-        )
-    ).scalars().all()
-
-    internal_by_ref = {tx.external_reference: tx for tx in internal_rows if tx.external_reference}
-    provider_by_ref = {ptx.provider_reference: ptx for ptx in provider_rows}
+    since_cutoff = datetime.now(UTC) - timedelta(hours=window_hours) if window_hours else None
 
     total_checked = 0
     matched = 0
     unmatched = 0
     amount_mismatch = 0
     status_mismatch = 0
-    discrepancies: list[ReconciliationDiscrepancy] = []
 
-    for ptx in provider_rows:
-        total_checked += 1
-        itx = internal_by_ref.get(ptx.provider_reference)
-        if itx is None:
-            unmatched += 1
-            discrepancies.append(
-                ReconciliationDiscrepancy(
-                    run_id=run.id,
-                    provider_reference=ptx.provider_reference,
-                    internal_transaction_id=None,
-                    discrepancy_type=DiscrepancyType.MISSING_INTERNAL.value,
-                    provider_status=ptx.status,
-                    internal_status=None,
-                    provider_amount_minor=ptx.amount_minor,
-                    internal_amount_minor=None,
-                    currency=ptx.currency,
+    # Keyset-paginated scan of ProviderTransaction -> indexed bulk lookup of LedgerTransaction & OPEN discrepancies
+    seen_provider_refs: set[str] = set()
+    last_created_at: datetime | None = None
+    last_id: uuid.UUID | None = None
+
+    while True:
+        ptx_stmt = select(ProviderTransaction)
+        if since_cutoff is not None:
+            ptx_stmt = ptx_stmt.where(ProviderTransaction.created_at >= since_cutoff)
+        if last_created_at is not None and last_id is not None:
+            ptx_stmt = ptx_stmt.where(
+                or_(
+                    ProviderTransaction.created_at > last_created_at,
+                    and_(
+                        ProviderTransaction.created_at == last_created_at,
+                        ProviderTransaction.id > last_id,
+                    ),
                 )
             )
-            continue
+        ptx_stmt = ptx_stmt.order_by(ProviderTransaction.created_at.asc(), ProviderTransaction.id.asc()).limit(batch_size)
+        batch_ptxs = (await session.execute(ptx_stmt)).scalars().all()
+        if not batch_ptxs:
+            break
 
-        if ptx.amount_minor != itx.amount_minor or ptx.currency != itx.currency:
-            amount_mismatch += 1
-            discrepancies.append(
-                ReconciliationDiscrepancy(
-                    run_id=run.id,
-                    provider_reference=ptx.provider_reference,
-                    internal_transaction_id=itx.id,
-                    discrepancy_type=DiscrepancyType.AMOUNT_MISMATCH.value,
-                    provider_status=ptx.status,
-                    internal_status=itx.status,
-                    provider_amount_minor=ptx.amount_minor,
-                    internal_amount_minor=itx.amount_minor,
-                    currency=ptx.currency,
-                )
-            )
-            continue
+        last_created_at = batch_ptxs[-1].created_at
+        last_id = batch_ptxs[-1].id
+        batch_refs = [ptx.provider_reference for ptx in batch_ptxs]
+        seen_provider_refs.update(batch_refs)
 
-        is_status_aligned = (
-            (ptx.status == "SUCCEEDED" and itx.status == TransactionStatus.SUCCEEDED.value)
-            or (ptx.status == "FAILED" and itx.status == TransactionStatus.FAILED.value)
-            or (
-                ptx.status == "PENDING"
-                and itx.status
-                in (
-                    TransactionStatus.PENDING.value,
-                    TransactionStatus.PROCESSING.value,
-                    TransactionStatus.UNKNOWN.value,
-                )
-            )
+        itx_res = await session.execute(
+            select(LedgerTransaction).where(LedgerTransaction.external_reference.in_(batch_refs))
         )
-        if not is_status_aligned:
-            status_mismatch += 1
-            discrepancies.append(
-                ReconciliationDiscrepancy(
-                    run_id=run.id,
-                    provider_reference=ptx.provider_reference,
-                    internal_transaction_id=itx.id,
-                    discrepancy_type=DiscrepancyType.STATUS_MISMATCH.value,
-                    provider_status=ptx.status,
-                    internal_status=itx.status,
-                    provider_amount_minor=ptx.amount_minor,
-                    internal_amount_minor=itx.amount_minor,
-                    currency=ptx.currency,
-                )
-            )
-            continue
+        internal_by_ref = {
+            tx.external_reference: tx for tx in itx_res.scalars().all() if tx.external_reference
+        }
 
-        matched += 1
-
-    for ref, itx in internal_by_ref.items():
-        if ref not in provider_by_ref:
-            total_checked += 1
-            unmatched += 1
-            discrepancies.append(
-                ReconciliationDiscrepancy(
-                    run_id=run.id,
-                    provider_reference=ref,
-                    internal_transaction_id=itx.id,
-                    discrepancy_type=DiscrepancyType.MISSING_PROVIDER.value,
-                    provider_status=None,
-                    internal_status=itx.status,
-                    provider_amount_minor=None,
-                    internal_amount_minor=itx.amount_minor,
-                    currency=itx.currency,
-                )
-            )
-
-    for d in discrepancies:
-        # Avoid re-opening identical discrepancy if already OPEN for the same provider_reference & type
-        existing_open = await session.execute(
-            select(ReconciliationDiscrepancy).where(
-                ReconciliationDiscrepancy.provider_reference == d.provider_reference,
-                ReconciliationDiscrepancy.discrepancy_type == d.discrepancy_type,
+        open_existing_res = await session.execute(
+            select(ReconciliationDiscrepancy.provider_reference, ReconciliationDiscrepancy.discrepancy_type).where(
+                ReconciliationDiscrepancy.provider_reference.in_(batch_refs),
                 ReconciliationDiscrepancy.resolution_status == DiscrepancyResolutionStatus.OPEN.value,
             )
         )
-        if existing_open.scalar_one_or_none() is None:
-            session.add(d)
+        open_pairs = {(ref, dtype) for ref, dtype in open_existing_res.all()}
+
+        for ptx in batch_ptxs:
+            total_checked += 1
+            itx = internal_by_ref.get(ptx.provider_reference)
+            if itx is None:
+                unmatched += 1
+                dtype = DiscrepancyType.MISSING_INTERNAL.value
+                if (ptx.provider_reference, dtype) not in open_pairs:
+                    open_pairs.add((ptx.provider_reference, dtype))
+                    session.add(
+                        ReconciliationDiscrepancy(
+                            run_id=run.id,
+                            provider_reference=ptx.provider_reference,
+                            internal_transaction_id=None,
+                            discrepancy_type=dtype,
+                            provider_status=ptx.status,
+                            internal_status=None,
+                            provider_amount_minor=ptx.amount_minor,
+                            internal_amount_minor=None,
+                            currency=ptx.currency,
+                        )
+                    )
+                continue
+
+            if ptx.amount_minor != itx.amount_minor or ptx.currency != itx.currency:
+                amount_mismatch += 1
+                dtype = DiscrepancyType.AMOUNT_MISMATCH.value
+                if (ptx.provider_reference, dtype) not in open_pairs:
+                    open_pairs.add((ptx.provider_reference, dtype))
+                    session.add(
+                        ReconciliationDiscrepancy(
+                            run_id=run.id,
+                            provider_reference=ptx.provider_reference,
+                            internal_transaction_id=itx.id,
+                            discrepancy_type=dtype,
+                            provider_status=ptx.status,
+                            internal_status=itx.status,
+                            provider_amount_minor=ptx.amount_minor,
+                            internal_amount_minor=itx.amount_minor,
+                            currency=ptx.currency,
+                        )
+                    )
+                continue
+
+            is_status_aligned = (
+                (ptx.status == "SUCCEEDED" and itx.status == TransactionStatus.SUCCEEDED.value)
+                or (ptx.status == "FAILED" and itx.status == TransactionStatus.FAILED.value)
+                or (
+                    ptx.status == "PENDING"
+                    and itx.status
+                    in (
+                        TransactionStatus.PENDING.value,
+                        TransactionStatus.PROCESSING.value,
+                        TransactionStatus.UNKNOWN.value,
+                    )
+                )
+            )
+            if not is_status_aligned:
+                status_mismatch += 1
+                dtype = DiscrepancyType.STATUS_MISMATCH.value
+                if (ptx.provider_reference, dtype) not in open_pairs:
+                    open_pairs.add((ptx.provider_reference, dtype))
+                    session.add(
+                        ReconciliationDiscrepancy(
+                            run_id=run.id,
+                            provider_reference=ptx.provider_reference,
+                            internal_transaction_id=itx.id,
+                            discrepancy_type=dtype,
+                            provider_status=ptx.status,
+                            internal_status=itx.status,
+                            provider_amount_minor=ptx.amount_minor,
+                            internal_amount_minor=itx.amount_minor,
+                            currency=ptx.currency,
+                        )
+                    )
+                continue
+
+            matched += 1
+
+    # Keyset-paginated scan of internal external-ref transactions to detect missing provider records
+    itx_last_created: datetime | None = None
+    itx_last_id: uuid.UUID | None = None
+    while True:
+        itx_stmt = select(LedgerTransaction).where(
+            LedgerTransaction.tx_type.in_(
+                [TransactionType.FUNDING.value, TransactionType.WITHDRAWAL.value]
+            ),
+            LedgerTransaction.external_reference.is_not(None),
+        )
+        if since_cutoff is not None:
+            itx_stmt = itx_stmt.where(LedgerTransaction.created_at >= since_cutoff)
+        if itx_last_created is not None and itx_last_id is not None:
+            itx_stmt = itx_stmt.where(
+                or_(
+                    LedgerTransaction.created_at > itx_last_created,
+                    and_(
+                        LedgerTransaction.created_at == itx_last_created,
+                        LedgerTransaction.id > itx_last_id,
+                    ),
+                )
+            )
+        itx_stmt = itx_stmt.order_by(LedgerTransaction.created_at.asc(), LedgerTransaction.id.asc()).limit(batch_size)
+        batch_itxs = (await session.execute(itx_stmt)).scalars().all()
+        if not batch_itxs:
+            break
+
+        itx_last_created = batch_itxs[-1].created_at
+        itx_last_id = batch_itxs[-1].id
+        candidate_refs = [tx.external_reference for tx in batch_itxs if tx.external_reference and tx.external_reference not in seen_provider_refs]
+        if not candidate_refs:
+            continue
+
+        ptx_found_refs = set(
+            (
+                await session.execute(
+                    select(ProviderTransaction.provider_reference).where(
+                        ProviderTransaction.provider_reference.in_(candidate_refs)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        missing_refs = [r for r in candidate_refs if r not in ptx_found_refs]
+        if missing_refs:
+            open_missing = set(
+                (
+                    await session.execute(
+                        select(ReconciliationDiscrepancy.provider_reference).where(
+                            ReconciliationDiscrepancy.provider_reference.in_(missing_refs),
+                            ReconciliationDiscrepancy.discrepancy_type == DiscrepancyType.MISSING_PROVIDER.value,
+                            ReconciliationDiscrepancy.resolution_status == DiscrepancyResolutionStatus.OPEN.value,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for itx in batch_itxs:
+                ref = itx.external_reference
+                if ref and ref in missing_refs:
+                    total_checked += 1
+                    unmatched += 1
+                    if ref not in open_missing:
+                        open_missing.add(ref)
+                        session.add(
+                            ReconciliationDiscrepancy(
+                                run_id=run.id,
+                                provider_reference=ref,
+                                internal_transaction_id=itx.id,
+                                discrepancy_type=DiscrepancyType.MISSING_PROVIDER.value,
+                                provider_status=None,
+                                internal_status=itx.status,
+                                provider_amount_minor=None,
+                                internal_amount_minor=itx.amount_minor,
+                                currency=itx.currency,
+                            )
+                        )
 
     # Internal accounting integrity checks: per-currency sums, unbalanced transactions,
     # balance projection vs ledger recomputation, and negative user balance guard.
@@ -284,7 +375,18 @@ async def run_reconciliation(
     run.amount_mismatch_count = amount_mismatch
     run.status_mismatch_count = status_mismatch
     run.status = "COMPLETED"
-    run.details_json = ledger_integrity
+    run.details_json = {
+        "ledger_integrity": ledger_integrity,
+        "provider_settlement": {
+            "window_hours": window_hours,
+            "batch_size": batch_size,
+            "total_checked": total_checked,
+            "matched_count": matched,
+            "unmatched_count": unmatched,
+            "amount_mismatch_count": amount_mismatch,
+            "status_mismatch_count": status_mismatch,
+        },
+    }
     await session.flush()
 
     open_count = int(
@@ -326,7 +428,92 @@ async def run_reconciliation(
         "status_mismatch_count": run.status_mismatch_count,
         "open_discrepancies": open_count,
         "ledger_integrity": ledger_integrity,
+        "provider_settlement": run.details_json["provider_settlement"],
         "completed_at": run.completed_at.isoformat(),
+    }
+
+
+async def recover_stuck_unknown_transactions(
+    session: AsyncSession,
+    *,
+    older_than_minutes: int = 5,
+    limit: int = 100,
+) -> dict[str, int]:
+    """
+    Investigate transactions stuck in UNKNOWN by querying authoritative provider status.
+    Never releases a withdrawal hold simply because time elapsed; only settles or releases
+    when provider reports an authoritative SUCCEEDED or FAILED outcome.
+    """
+    cutoff = datetime.now(UTC) - timedelta(minutes=older_than_minutes)
+    stuck_res = await session.execute(
+        select(LedgerTransaction)
+        .where(
+            LedgerTransaction.status == TransactionStatus.UNKNOWN.value,
+            LedgerTransaction.tx_type.in_(
+                [TransactionType.FUNDING.value, TransactionType.WITHDRAWAL.value]
+            ),
+            LedgerTransaction.external_reference.is_not(None),
+            LedgerTransaction.updated_at <= cutoff,
+        )
+        .order_by(LedgerTransaction.updated_at.asc())
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    stuck_txs = stuck_res.scalars().all()
+    if not stuck_txs:
+        return {"inspected": 0, "settled": 0, "failed_released": 0, "still_pending": 0}
+
+    refs = [t.external_reference for t in stuck_txs if t.external_reference]
+    ptx_res = await session.execute(
+        select(ProviderTransaction).where(ProviderTransaction.provider_reference.in_(refs))
+    )
+    ptx_map = {p.provider_reference: p for p in ptx_res.scalars().all()}
+
+    settled = 0
+    failed_released = 0
+    still_pending = 0
+    for tx in stuck_txs:
+        ptx = ptx_map.get(tx.external_reference or "")
+        if ptx is None or ptx.status not in ("SUCCEEDED", "FAILED"):
+            still_pending += 1
+            continue
+        if ptx.amount_minor != tx.amount_minor or ptx.currency != tx.currency:
+            still_pending += 1
+            continue
+        if tx.tx_type == TransactionType.FUNDING.value:
+            await _handle_funding_webhook(
+                session,
+                tx=tx,
+                reported_status=ptx.status,
+                reason="Stuck UNKNOWN auto-recovery against authoritative provider record",
+            )
+        else:
+            await _handle_withdrawal_webhook(
+                session,
+                tx=tx,
+                reported_status=ptx.status,
+                reason="Stuck UNKNOWN auto-recovery against authoritative provider record",
+            )
+        if ptx.status == "SUCCEEDED":
+            settled += 1
+        else:
+            failed_released += 1
+        await record_audit_log(
+            session,
+            actor_user_id=None,
+            actor_role="SYSTEM",
+            action="STUCK_UNKNOWN_RECOVERED",
+            target_type="TRANSACTION",
+            target_id=str(tx.id),
+            reason=f"Resolved UNKNOWN transaction to {ptx.status} from provider record {ptx.provider_reference}",
+        )
+
+    await session.flush()
+    return {
+        "inspected": len(stuck_txs),
+        "settled": settled,
+        "failed_released": failed_released,
+        "still_pending": still_pending,
     }
 
 

@@ -2,6 +2,7 @@ import csv
 import io
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
@@ -322,7 +323,7 @@ async def generate_statement(
         .order_by(LedgerEntry.created_at.asc())
         .limit(500)
     )
-    rows = []
+    rows: list[dict[str, Any]] = []
     for entry, tx in entries_res.all():
         rows.append(
             {

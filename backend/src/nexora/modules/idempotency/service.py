@@ -3,12 +3,13 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import CursorResult, delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.config import get_settings
 from nexora.core.enums import IdempotencyStatus
 from nexora.core.exceptions import ConflictError, ValidationError
 from nexora.core.metrics import IDEMPOTENCY_HITS_TOTAL
@@ -35,9 +36,13 @@ async def acquire_idempotency(
     operation: str,
     idempotency_key: str,
     payload: dict[str, Any],
-    ttl_hours: int = 24,
+    operation_category: str = "FINANCIAL",
+    ttl_hours: int | None = None,
 ) -> IdempotencyAcquisition:
-    """Claim an idempotency scope atomically in PostgreSQL or return an existing completed replay."""
+    """
+    Claim an idempotency scope atomically in PostgreSQL or return an existing completed replay.
+    Financial idempotency keys are retained for 90 days by default (never expired in-progress).
+    """
     clean_key = (idempotency_key or "").strip()
     if not clean_key or len(clean_key) > 128:
         raise ValidationError(
@@ -45,9 +50,18 @@ async def acquire_idempotency(
             "Header 'Idempotency-Key' is required (1-128 characters).",
         )
 
+    settings = get_settings()
+    cat = operation_category.upper() if operation_category.upper() in ("FINANCIAL", "STANDARD") else "FINANCIAL"
+    if ttl_hours is not None:
+        retention = timedelta(hours=ttl_hours)
+    elif cat == "FINANCIAL":
+        retention = timedelta(days=settings.financial_idempotency_retention_days)
+    else:
+        retention = timedelta(hours=settings.standard_idempotency_retention_hours)
+
     req_hash = compute_request_hash(payload)
     now = datetime.now(UTC)
-    expires_at = now + timedelta(hours=ttl_hours)
+    expires_at = now + retention
     new_id = uuid.uuid4()
 
     stmt = (
@@ -56,6 +70,7 @@ async def acquire_idempotency(
             id=new_id,
             user_id=user_id,
             operation=operation,
+            operation_category=cat,
             idempotency_key=clean_key,
             request_hash=req_hash,
             status=IdempotencyStatus.IN_PROGRESS.value,
@@ -151,4 +166,4 @@ async def purge_expired_idempotency_records(session: AsyncSession) -> int:
         )
     )
     await session.flush()
-    return int(res.rowcount or 0)
+    return int(cast(CursorResult[Any], res).rowcount or 0)

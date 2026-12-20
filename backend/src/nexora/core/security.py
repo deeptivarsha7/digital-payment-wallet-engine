@@ -142,5 +142,15 @@ def verify_webhook_signature(
         )
 
     expected = sign_webhook_payload(raw_body, timestamp, secret=secret)
-    if not hmac.compare_digest(expected, signature.strip()):
-        raise AuthenticationError("INVALID_WEBHOOK_SIGNATURE", "Webhook signature verification failed.")
+    sig_clean = signature.strip()
+    if hmac.compare_digest(expected, sig_clean):
+        return
+
+    if secret is None and settings.provider_webhook_previous_secret:
+        prev_expected = sign_webhook_payload(
+            raw_body, timestamp, secret=settings.provider_webhook_previous_secret
+        )
+        if hmac.compare_digest(prev_expected, sig_clean):
+            return
+
+    raise AuthenticationError("INVALID_WEBHOOK_SIGNATURE", "Webhook signature verification failed.")

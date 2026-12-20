@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from fastapi import Depends, Header, Request
@@ -56,8 +56,12 @@ async def get_current_auth(
     step_up_ok = False
     if x_step_up_token:
         step_payload = decode_access_token(x_step_up_token, expected_scope="step_up")
-        if step_payload.get("sub") == str(user.id):
-            step_up_ok = True
+        if step_payload.get("sub") != str(user.id) or step_payload.get("sid") != str(sess.id):
+            raise AuthenticationError(
+                "STEP_UP_SESSION_MISMATCH",
+                "Step-up token does not match the current authenticated session.",
+            )
+        step_up_ok = True
 
     ip_addr = request.client.host if request.client else None
     return AuthContext(
@@ -69,7 +73,7 @@ async def get_current_auth(
     )
 
 
-def require_roles(*allowed_roles: UserRole) -> Callable[[AuthContext], AuthContext]:
+def require_roles(*allowed_roles: UserRole) -> Callable[[AuthContext], Awaitable[AuthContext]]:
     allowed_set = frozenset(allowed_roles)
 
     async def _dependency(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:

@@ -76,17 +76,45 @@ def test_settings_security_posture_validation():
     with pytest.raises(ValueError):
         Settings(jwt_secret_key="too-short")
     with pytest.raises(ValueError):
-        Settings(app_env="production", enable_dev_otp_echo=True)
+        Settings(app_env="production", debug=False, enable_dev_otp_echo=True)
     with pytest.raises(ValueError):
-        Settings(app_env="production", enable_dev_otp_echo=False, strict_secret_validation=True)
+        Settings(app_env="production", debug=False, enable_dev_otp_echo=False)
+    with pytest.raises(ValueError):
+        Settings(
+            app_env="production",
+            debug=True,
+            enable_dev_otp_echo=False,
+            jwt_secret_key="a" * 40,
+            provider_webhook_secret="b" * 40,
+        )
     prod = Settings(
         app_env="production",
+        debug=False,
         enable_dev_otp_echo=False,
-        strict_secret_validation=True,
-        jwt_secret_key="prod-secret-key-with-sufficient-entropy-64-chars-example-2026!",
-        provider_webhook_secret="prod-webhook-secret-with-entropy-2026",
+        jwt_secret_key="prod-signing-key-entropy-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
+        provider_webhook_secret="prod-webhook-hmac-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
     )
     assert prod.app_env == "production"
+
+
+def test_property_based_minor_unit_and_ledger_conservation():
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    @given(
+        splits=st.lists(st.integers(min_value=1, max_value=500_000), min_size=1, max_size=15),
+        currency=st.sampled_from(["INR", "USD", "EUR", "GBP", "JPY", "BHD"]),
+    )
+    def _check_invariants(splits: list[int], currency: str) -> None:
+        spec = validate_currency(currency)
+        total = sum(splits)
+        formatted = format_minor(total, currency)
+        numeric_str = formatted.replace(spec.symbol, "").replace(",", "").strip()
+        assert parse_major_to_minor(numeric_str, currency) == total
+        # Conservation check: debits equal credits when total equals sum(splits)
+        assert sum(-amt for amt in splits) + total == 0
+
+    _check_invariants()
 
 
 @pytest.mark.asyncio

@@ -150,3 +150,36 @@ async def test_postgres_enforces_balanced_and_immutable_ledger(client: AsyncClie
         assert report["normal_balance"] == "DEBIT"
         assert report["projected_balance_minor"] == 500_000
         assert report["is_consistent"] is True
+
+        # Database TRUNCATE trigger protects immutable ledger_entries & audit_logs
+        with pytest.raises(DBAPIError) as trunc_exc:
+            await db.execute(text("TRUNCATE TABLE ledger_entries"))
+            await db.commit()
+        assert "truncate is forbidden" in str(trunc_exc.value).lower()
+        await db.rollback()
+
+        # Database CHECK constraints reject integer overflow amounts and unsupported currencies
+        avail, _ = await get_wallet_accounts(db, uuid.UUID(u["default_wallet_id"]))
+        overflow_tx = LedgerTransaction(
+            reference=f"OVF-{uuid.uuid4().hex[:8]}",
+            tx_type=TransactionType.ADJUSTMENT.value,
+            status=TransactionStatus.PENDING.value,
+            currency="INR",
+            amount_minor=10**14 + 1,
+        )
+        db.add(overflow_tx)
+        with pytest.raises(DBAPIError):
+            await db.commit()
+        await db.rollback()
+
+        bad_curr_hdr = LedgerTransaction(
+            reference=f"ISO-{uuid.uuid4().hex[:8]}",
+            tx_type=TransactionType.ADJUSTMENT.value,
+            status=TransactionStatus.PENDING.value,
+            currency="XYZ",
+            amount_minor=100,
+        )
+        db.add(bad_curr_hdr)
+        with pytest.raises(DBAPIError):
+            await db.commit()
+        await db.rollback()

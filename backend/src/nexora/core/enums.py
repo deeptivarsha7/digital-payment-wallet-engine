@@ -249,6 +249,7 @@ class RiskDecision(StrEnum):
 
 class OutboxStatus(StrEnum):
     PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
     RETRYING = "RETRYING"
     PUBLISHED = "PUBLISHED"
     POISON = "POISON"

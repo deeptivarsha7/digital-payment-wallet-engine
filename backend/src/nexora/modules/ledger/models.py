@@ -13,9 +13,19 @@ from nexora.modules.user.models import utcnow
 class LedgerTransaction(Base):
     __tablename__ = "ledger_transactions"
     __table_args__ = (
-        CheckConstraint("amount_minor > 0", name="chk_tx_amount_positive"),
+        CheckConstraint(
+            "amount_minor > 0 AND amount_minor <= 100000000000000",
+            name="chk_tx_amount_bounds",
+        ),
         CheckConstraint("fee_minor >= 0", name="chk_tx_fee_non_negative"),
-        CheckConstraint("refunded_amount_minor >= 0", name="chk_tx_refunded_non_negative"),
+        CheckConstraint(
+            "refunded_amount_minor >= 0 AND refunded_amount_minor <= amount_minor",
+            name="chk_tx_refunded_bounds",
+        ),
+        CheckConstraint(
+            "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
+            name="chk_tx_currency_supported",
+        ),
         CheckConstraint(
             "status IN ('CREATED','PENDING','REQUIRES_ACTION','PROCESSING','SUCCEEDED','FAILED',"
             "'CANCELLED','EXPIRED','UNKNOWN','REVERSED','PARTIALLY_REFUNDED','REFUNDED','DISPUTED')",
@@ -70,7 +80,14 @@ class LedgerEntry(Base):
     __tablename__ = "ledger_entries"
     __table_args__ = (
         CheckConstraint("entry_type IN ('DEBIT','CREDIT')", name="chk_ledger_entry_type"),
-        CheckConstraint("amount_minor > 0", name="chk_ledger_entry_amount_positive"),
+        CheckConstraint(
+            "amount_minor > 0 AND amount_minor <= 100000000000000",
+            name="chk_ledger_entry_amount_bounds",
+        ),
+        CheckConstraint(
+            "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
+            name="chk_ledger_entry_currency_supported",
+        ),
         Index("idx_ledger_account_time", "account_id", "created_at"),
         Index("idx_ledger_tx", "transaction_id"),
     )

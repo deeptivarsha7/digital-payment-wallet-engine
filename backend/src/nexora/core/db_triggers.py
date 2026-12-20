@@ -118,9 +118,35 @@ PG_INVARIANT_STATEMENTS: list[str] = [
     FOR EACH ROW
     EXECUTE FUNCTION fn_immutable_audit_logs();
     """,
+    """
+    CREATE OR REPLACE FUNCTION fn_forbid_truncate()
+    RETURNS TRIGGER AS $$
+    BEGIN
+        RAISE EXCEPTION 'TRUNCATE is forbidden on immutable financial audit table %', TG_TABLE_NAME;
+    END;
+    $$ LANGUAGE plpgsql;
+    """,
+    "DROP TRIGGER IF EXISTS trg_no_truncate_ledger_entries ON ledger_entries;",
+    """
+    CREATE TRIGGER trg_no_truncate_ledger_entries
+    BEFORE TRUNCATE ON ledger_entries
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_forbid_truncate();
+    """,
+    "DROP TRIGGER IF EXISTS trg_no_truncate_audit_logs ON audit_logs;",
+    """
+    CREATE TRIGGER trg_no_truncate_audit_logs
+    BEFORE TRUNCATE ON audit_logs
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_forbid_truncate();
+    """,
+    "REVOKE UPDATE, DELETE, TRUNCATE ON ledger_entries, audit_logs FROM PUBLIC;",
 ]
 
 PG_DROP_INVARIANT_STATEMENTS: list[str] = [
+    "DROP TRIGGER IF EXISTS trg_no_truncate_audit_logs ON audit_logs;",
+    "DROP TRIGGER IF EXISTS trg_no_truncate_ledger_entries ON ledger_entries;",
+    "DROP FUNCTION IF EXISTS fn_forbid_truncate();",
     "DROP TRIGGER IF EXISTS trg_immutable_audit_logs ON audit_logs;",
     "DROP FUNCTION IF EXISTS fn_immutable_audit_logs();",
     "DROP TRIGGER IF EXISTS trg_immutable_ledger_entries ON ledger_entries;",

@@ -3,7 +3,7 @@ from functools import lru_cache
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_PLACEHOLDER_SECRET_MARKERS = ("dev-only-", "change-me-")
+_PLACEHOLDER_SECRET_MARKERS = ("dev-only-", "change-me-", "local-testing", "example")
 
 
 class Settings(BaseSettings):
@@ -45,10 +45,15 @@ class Settings(BaseSettings):
     max_login_attempts: int = 5
     lockout_minutes: int = 15
     enable_dev_otp_echo: bool = True
-    strict_secret_validation: bool = False
+    cookie_secure: bool = False
+
+    # Idempotency Retention
+    financial_idempotency_retention_days: int = 90
+    standard_idempotency_retention_hours: int = 24
 
     # Provider webhook & simulator
     provider_webhook_secret: str = "dev-only-provider-webhook-hmac-secret-2026"
+    provider_webhook_previous_secret: str | None = None
     provider_simulator_latency_ms: int = 10
     webhook_replay_window_seconds: int = 300
 
@@ -63,10 +68,13 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 240
     auth_rate_limit_per_minute: int = 40
     max_request_body_bytes: int = 2 * 1024 * 1024  # 2 MiB
+    ws_ticket_ttl_seconds: int = 30
+    ws_max_connections_per_user: int = 5
 
     # Workers
     outbox_poll_interval_seconds: float = 0.75
     outbox_max_retries: int = 5
+    outbox_lease_seconds: int = 30
     recurring_poll_interval_seconds: float = 15.0
     enable_background_workers: bool = True
 
@@ -77,12 +85,21 @@ class Settings(BaseSettings):
         if len(self.provider_webhook_secret) < 16:
             raise ValueError("provider_webhook_secret must be at least 16 characters.")
         if self.app_env.lower() == "production":
+            if self.debug:
+                raise ValueError("debug must be False when app_env is 'production'.")
             if self.enable_dev_otp_echo:
                 raise ValueError("enable_dev_otp_echo must be False when app_env is 'production'.")
-            if self.strict_secret_validation and any(
-                marker in s for s in (self.jwt_secret_key, self.provider_webhook_secret) for marker in _PLACEHOLDER_SECRET_MARKERS
+            if len(self.provider_webhook_secret) < 32:
+                raise ValueError("provider_webhook_secret must be at least 32 characters in production.")
+            if self.jwt_secret_key == self.provider_webhook_secret:
+                raise ValueError("jwt_secret_key and provider_webhook_secret must be distinct in production.")
+            for label, secret in (
+                ("jwt_secret_key", self.jwt_secret_key),
+                ("provider_webhook_secret", self.provider_webhook_secret),
             ):
-                raise ValueError("Default placeholder secrets are forbidden in strict production mode.")
+                low = secret.lower()
+                if any(marker in low for marker in _PLACEHOLDER_SECRET_MARKERS):
+                    raise ValueError(f"Default/placeholder secret forbidden for {label} in production.")
         return self
 
 

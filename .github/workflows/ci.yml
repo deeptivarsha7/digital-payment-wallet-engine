@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: nexora
           POSTGRES_PASSWORD: nexora_test_pass
@@ -44,6 +44,9 @@ jobs:
       - name: Lint with Ruff
         working-directory: backend
         run: ruff check src tests alembic
+      - name: Typecheck with Mypy
+        working-directory: backend
+        run: mypy src
       - name: Verify Alembic migration lifecycle & pytest suite
         working-directory: backend
         env:
@@ -72,9 +75,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install, Typecheck & Build Frontend
+      - name: Install, Test, Typecheck & Build Frontend
         working-directory: frontend
         run: |
           npm ci
+          npm test
           npx tsc --noEmit
           npm run build

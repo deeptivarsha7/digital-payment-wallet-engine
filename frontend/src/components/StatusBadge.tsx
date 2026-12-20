@@ -62,28 +62,4 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
   return <span className={`badge ${cls}`}>{s}</span>;
 };
 
-export function toMinor(majorInput: string, currency: string): number {
-  const digits = ["JPY", "KRW"].includes(currency.toUpperCase()) ? 0 : ["BHD", "KWD"].includes(currency.toUpperCase()) ? 3 : 2;
-  const parsed = Number(majorInput);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-  return Math.round(parsed * Math.pow(10, digits));
-}
-
-export function formatMinorSimple(minor: number, currency: string): string {
-  const symbols: Record<string, string> = {
-    INR: "₹",
-    USD: "$",
-    EUR: "€",
-    GBP: "£",
-    SGD: "S$",
-    AED: "د.إ",
-    JPY: "¥",
-    BHD: "BD ",
-  };
-  const digits = ["JPY", "KRW"].includes(currency) ? 0 : ["BHD", "KWD"].includes(currency) ? 3 : 2;
-  const val = minor / Math.pow(10, digits);
-  return `${symbols[currency] || currency + " "}${val.toLocaleString(undefined, {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  })}`;
-}
+export { formatMinorSimple, toMinor } from "../utils/currency";
