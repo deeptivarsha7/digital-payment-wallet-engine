@@ -1,0 +1,120 @@
+# NexaPay (Nexora Engine) — Database Schema & Accounting Model
+
+All schema migrations live in `backend/alembic/versions/` (`0001_initial_nexora_schema.py`, `0002_hardening_invariants.py`) and PostgreSQL invariant triggers live in `backend/src/nexora/core/db_triggers.py`.
+
+---
+
+## 1. Accounting Normal-Balance Model
+
+Every `ledger_accounts` row carries an explicit `accounting_category` and `normal_balance` so balance projections and ledger audits follow strict double-entry accounting rules rather than applying `credits - debits` blindly across assets and liabilities:
+
+| Account Type | Accounting Category | Normal Balance | Increase Entry | Decrease Entry | Projection Formula | Allow Negative |
+| --- | --- | --- | --- | --- | --- | --- |
+| `WALLET_AVAILABLE` | `LIABILITY` | `CREDIT` | `CREDIT` | `DEBIT` | `SUM(CREDIT) - SUM(DEBIT)` | `false` (`CHECK >= 0`) |
+| `WALLET_HELD` | `LIABILITY` | `CREDIT` | `CREDIT` | `DEBIT` | `SUM(CREDIT) - SUM(DEBIT)` | `false` (`CHECK >= 0`) |
+| `SYSTEM_FEE_REVENUE` | `REVENUE` | `CREDIT` | `CREDIT` | `DEBIT` | `SUM(CREDIT) - SUM(DEBIT)` | `true` |
+| `SYSTEM_EXTERNAL_FUNDING:S0..S7` | `ASSET` | `DEBIT` | `DEBIT` | `CREDIT` | `SUM(DEBIT) - SUM(CREDIT)` | `true` |
+| `SYSTEM_EXTERNAL_WITHDRAWAL:S0..S7` | `ASSET` | `DEBIT` | `DEBIT` | `CREDIT` | `SUM(DEBIT) - SUM(CREDIT)` | `true` |
+| `SYSTEM_SETTLEMENT_CLEARING:S0..S7` | `ASSET` | `DEBIT` | `DEBIT` | `CREDIT` | `SUM(DEBIT) - SUM(CREDIT)` | `true` |
+| `SYSTEM_ADJUSTMENT` | `EQUITY` | `CREDIT` | `CREDIT` | `DEBIT` | `SUM(CREDIT) - SUM(DEBIT)` | `true` |
+
+> **Why Shard System Clearing Accounts (`S0..S7`)?**
+> Locking a single global funding/withdrawal clearing account row would serialize concurrent deposits across unrelated users onto one hotspot lock. Deterministically sharding clearing accounts across 8 buckets (`crc32(wallet_id) % 8`) preserves full `WalletBalance` auditability while allowing concurrent deposits across wallets to proceed in parallel.
+
+---
+
+## 2. Entity-Relationship Diagram (Core Financial Domain)
+
+```mermaid
+erDiagram
+    USERS ||--o{ USER_SESSIONS : owns
+    USERS ||--|| USER_CREDENTIALS : has
+    USERS ||--o{ WALLETS : owns
+    USERS ||--o{ PAYMENT_METHODS : links
+    WALLETS ||--|| TRANSACTION_LIMITS : enforces
+    WALLETS ||--o{ LEDGER_ACCOUNTS : maps_to
+    WALLETS ||--o{ TRANSACTION_HOLDS : reserves
+    LEDGER_ACCOUNTS ||--|| WALLET_BALANCES : projects
+    LEDGER_TRANSACTIONS ||--o{ LEDGER_ENTRIES : contains
+    LEDGER_ACCOUNTS ||--o{ LEDGER_ENTRIES : records
+    LEDGER_TRANSACTIONS ||--o{ TRANSACTION_STATE_HISTORY : tracks
+    LEDGER_TRANSACTIONS ||--o{ REFUNDS : compensated_by
+    LEDGER_TRANSACTIONS ||--o{ DISPUTES : challenged_by
+    RECONCILIATION_RUNS ||--o{ RECONCILIATION_DISCREPANCIES : detects
+
+    USERS {
+        uuid id PK
+        string email UK
+        string phone UK
+        string role
+        string status
+    }
+    WALLETS {
+        uuid id PK
+        string wallet_reference UK
+        uuid user_id FK
+        char currency
+        boolean is_default
+        string status
+    }
+    LEDGER_ACCOUNTS {
+        uuid id PK
+        string account_code UK
+        uuid wallet_id FK
+        string account_type
+        string accounting_category
+        string normal_balance
+        char currency
+        boolean is_system
+        boolean allow_negative
+    }
+    WALLET_BALANCES {
+        uuid account_id PK,FK
+        uuid wallet_id FK
+        char currency
+        bigint balance_minor
+        bigint version
+    }
+    LEDGER_TRANSACTIONS {
+        uuid id PK
+        string reference UK
+        string tx_type
+        string status
+        char currency
+        bigint amount_minor
+        bigint refunded_amount_minor
+        string external_reference UK
+    }
+    LEDGER_ENTRIES {
+        uuid id PK
+        uuid transaction_id FK
+        uuid account_id FK
+        string entry_type
+        bigint amount_minor
+        char currency
+        bigint balance_after_minor
+    }
+    IDEMPOTENCY_RECORDS {
+        uuid id PK
+        uuid user_id
+        string operation
+        string idempotency_key
+        char request_hash
+        string status
+        int response_status_code
+        jsonb response_body
+        timestamptz expires_at
+    }
+```
+
+---
+
+## 3. Core Tables Summary (27 Relational Tables)
+
+| Domain | Tables | Key Integrity Guarantees |
+| --- | --- | --- |
+| **Identity & Security** | `users`, `user_credentials`, `user_sessions` | Unique email/phone, Argon2id hashes, rotating `refresh_token_hash` with `token_family_id` reuse family revocation |
+| **Wallets & Limits** | `wallets`, `transaction_holds`, `transaction_limits`, `spending_budgets` | `UNIQUE(user_id, currency, label)`, status `CHECK`, `0 < per_tx <= daily <= monthly` |
+| **Double-Entry Core** | `ledger_accounts`, `wallet_balances`, `ledger_transactions`, `ledger_entries`, `transaction_state_history` | Non-negative user `wallet_balances`, `normal_balance` `CHECK`, `amount_minor > 0`, currency-match check, deferred balanced-tx & posted-entries triggers, `BEFORE UPDATE/DELETE` immutability triggers |
+| **Payments & Commerce** | `idempotency_records`, `payment_methods`, `payment_requests`, `merchants`, `merchant_payment_links`, `merchant_settlements`, `refunds`, `disputes`, `recurring_payments` | `UNIQUE(user_id, operation, idempotency_key)` with `ON CONFLICT DO NOTHING` atomic reservation, partial index on active/pending/unknown transactions |
+| **Provider, Outbox & Governance** | `provider_transactions`, `webhook_events`, `outbox_events`, `processed_events`, `notifications`, `risk_assessments`, `reconciliation_runs`, `reconciliation_discrepancies`, `audit_logs` | Unique `provider_event_id`, webhook amount/currency/timestamp verification, `UNIQUE(event_id, consumer_group)`, append-only `audit_logs` trigger |

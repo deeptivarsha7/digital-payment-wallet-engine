@@ -1,0 +1,254 @@
+import asyncio
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager, suppress
+
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from nexora.core.config import get_settings
+from nexora.core.database import dispose_database, get_engine, get_session_factory
+from nexora.core.exceptions import NexoraError
+from nexora.core.logging import configure_logging, request_id_ctx
+from nexora.core.metrics import HTTP_REQUEST_DURATION_SECONDS, HTTP_REQUESTS_TOTAL, metrics_payload
+from nexora.core.rate_limit import rate_limiter
+from nexora.modules.admin.router import router as admin_router
+from nexora.modules.analytics.router import router as analytics_router
+from nexora.modules.auth.router import router as auth_router
+from nexora.modules.dispute.router import router as dispute_router
+from nexora.modules.funding.router import router as funding_router
+from nexora.modules.idempotency.service import purge_expired_idempotency_records
+from nexora.modules.merchant.router import merchant_payments_router, merchants_router
+from nexora.modules.notification.router import (
+    notifications_websocket_endpoint,
+)
+from nexora.modules.notification.router import (
+    router as notification_router,
+)
+from nexora.modules.outbox.worker import flush_outbox_batch, outbox_dispatcher, run_kafka_consumer_loop
+from nexora.modules.payment_request.router import router as payment_request_router
+from nexora.modules.provider_sim.router import router as provider_sim_router
+from nexora.modules.recurring.router import process_due_recurring_payments
+from nexora.modules.recurring.router import router as recurring_router
+from nexora.modules.refund.router import router as refund_router
+from nexora.modules.transaction.router import statements_router, tx_router
+from nexora.modules.transfer.router import router as transfer_router
+from nexora.modules.user.router import security_router, users_router
+from nexora.modules.wallet.router import router as wallet_router
+from nexora.modules.withdrawal.router import router as withdrawal_router
+
+logger = logging.getLogger("nexora.api")
+
+
+async def _outbox_loop() -> None:
+    settings = get_settings()
+    while True:
+        try:
+            await flush_outbox_batch(limit=50)
+        except Exception as exc:
+            logger.warning("Outbox worker iteration failed: %s", exc)
+        await asyncio.sleep(settings.outbox_poll_interval_seconds)
+
+
+async def _recurring_loop() -> None:
+    settings = get_settings()
+    while True:
+        try:
+            await process_due_recurring_payments()
+        except Exception as exc:
+            logger.warning("Recurring worker iteration failed: %s", exc)
+        await asyncio.sleep(settings.recurring_poll_interval_seconds)
+
+
+async def _idempotency_purge_loop() -> None:
+    factory = get_session_factory()
+    while True:
+        try:
+            async with factory() as session:
+                await purge_expired_idempotency_records(session)
+                await session.commit()
+        except Exception as exc:
+            logger.warning("Idempotency purge iteration failed: %s", exc)
+        await asyncio.sleep(3600)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    configure_logging(debug=settings.debug)
+    get_engine()
+    await rate_limiter.init_redis()
+    await outbox_dispatcher.start()
+
+    tasks: list[asyncio.Task] = []
+    if settings.enable_background_workers:
+        tasks.append(asyncio.create_task(_outbox_loop()))
+        tasks.append(asyncio.create_task(_recurring_loop()))
+        tasks.append(asyncio.create_task(_idempotency_purge_loop()))
+        if settings.kafka_enabled:
+            tasks.append(asyncio.create_task(run_kafka_consumer_loop()))
+
+    try:
+        yield
+    finally:
+        for t in tasks:
+            t.cancel()
+            with suppress(asyncio.CancelledError):
+                await t
+        await outbox_dispatcher.stop()
+        await rate_limiter.close()
+        await dispose_database()
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title="NexaPay API",
+        version="1.0.0",
+        description=(
+            "NexaPay — One Tap. Infinite Possibilities. A smarter payment experience. "
+            "Double-Entry Digital Wallet & Payment Processing Platform."
+        ),
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
+    )
+
+    @app.middleware("http")
+    async def request_context_and_security_middleware(request: Request, call_next):
+        req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        token = request_id_ctx.set(req_id)
+
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > settings.max_request_body_bytes:
+            request_id_ctx.reset(token)
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "error": {
+                        "code": "PAYLOAD_TOO_LARGE",
+                        "message": "Request body exceeds maximum allowed size.",
+                        "request_id": req_id,
+                    }
+                },
+            )
+
+        start = time.perf_counter()
+        try:
+            response = await call_next(request)
+        finally:
+            elapsed = time.perf_counter() - start
+
+        path_label = request.url.path
+        HTTP_REQUESTS_TOTAL.labels(
+            method=request.method,
+            path=path_label,
+            status=str(response.status_code),
+        ).inc()
+        HTTP_REQUEST_DURATION_SECONDS.labels(method=request.method, path=path_label).observe(elapsed)
+
+        response.headers["X-Request-ID"] = req_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+        if path_label.startswith("/api/v1"):
+            response.headers["Cache-Control"] = "no-store"
+
+        request_id_ctx.reset(token)
+        return response
+
+    @app.exception_handler(NexoraError)
+    async def nexora_error_handler(request: Request, exc: NexoraError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "details": exc.details,
+                    "request_id": request_id_ctx.get("-"),
+                }
+            },
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "REQUEST_VALIDATION_FAILED",
+                    "message": "Request validation failed.",
+                    "details": {"issues": exc.errors()},
+                    "request_id": request_id_ctx.get("-"),
+                }
+            },
+        )
+
+    @app.get("/health", tags=["Health & Observability"])
+    @app.get("/health/live", tags=["Health & Observability"])
+    async def health():
+        return {"status": "ok", "service": "nexapay-wallet-api", "version": "1.0.0"}
+
+    @app.get("/ready", tags=["Health & Observability"])
+    @app.get("/health/ready", tags=["Health & Observability"])
+    async def ready():
+        factory = get_session_factory()
+        async with factory() as session:
+            await session.execute(text("SELECT 1"))
+        redis_status = "disabled"
+        if rate_limiter._redis is not None:
+            try:
+                await rate_limiter._redis.ping()
+                redis_status = "connected"
+            except Exception:
+                redis_status = "degraded"
+        return {"status": "ready", "database": "connected", "redis": redis_status}
+
+    @app.get("/metrics", tags=["Health & Observability"])
+    async def metrics():
+        data, content_type = metrics_payload()
+        return Response(content=data, media_type=content_type)
+
+    app.add_api_websocket_route("/ws/notifications", notifications_websocket_endpoint)
+
+    v1 = settings.api_v1_prefix
+    for r in (
+        auth_router,
+        users_router,
+        security_router,
+        wallet_router,
+        transfer_router,
+        payment_request_router,
+        funding_router,
+        withdrawal_router,
+        merchants_router,
+        merchant_payments_router,
+        refund_router,
+        dispute_router,
+        recurring_router,
+        tx_router,
+        statements_router,
+        notification_router,
+        analytics_router,
+        provider_sim_router,
+        admin_router,
+    ):
+        app.include_router(r, prefix=v1)
+
+    return app
+
+
+app = create_app()

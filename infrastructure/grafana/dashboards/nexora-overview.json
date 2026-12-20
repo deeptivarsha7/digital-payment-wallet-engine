@@ -1,0 +1,65 @@
+{
+  "title": "NexaPay — Financial Operations & Observability",
+  "uid": "nexora-wallet-ops",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total Transactions Posted",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "sum(nexora_transactions_total)", "legendFormat": "Transactions" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Unpublished Outbox Lag",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "nexora_outbox_pending_events", "legendFormat": "Pending Outbox" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Open Reconciliation Discrepancies",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "nexora_reconciliation_open_discrepancies", "legendFormat": "Open Discrepancies" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Idempotency Cache Hits",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "sum(nexora_idempotency_hits_total)", "legendFormat": "Replays Prevented" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "API Request Rate by Route",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "sum(rate(nexora_http_requests_total[1m])) by (path)", "legendFormat": "{{path}}" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "HTTP Latency p95 (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(nexora_http_request_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p95" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Risk Engine Decisions",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [{ "expr": "sum(nexora_risk_decisions_total) by (decision)", "legendFormat": "{{decision}}" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Transactions by Type & Status",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [{ "expr": "sum(nexora_transactions_total) by (tx_type, status)", "legendFormat": "{{tx_type}} - {{status}}" }]
+    }
+  ]
+}

@@ -1,0 +1,145 @@
+import asyncio
+import json
+import uuid
+from collections import defaultdict
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from nexora.core.database import get_db
+from nexora.core.exceptions import NotFoundError
+from nexora.core.security import decode_access_token
+from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.notification.models import Notification
+
+router = APIRouter(prefix="/notifications", tags=["Notifications"])
+
+
+class NotificationWebSocketHub:
+    """In-process WebSocket fan-out hub for live user transaction alerts."""
+
+    def __init__(self) -> None:
+        self._connections: dict[str, set[WebSocket]] = defaultdict(set)
+        self._lock = asyncio.Lock()
+
+    async def connect(self, user_id: str, ws: WebSocket) -> None:
+        await ws.accept()
+        async with self._lock:
+            self._connections[user_id].add(ws)
+
+    async def disconnect(self, user_id: str, ws: WebSocket) -> None:
+        async with self._lock:
+            conns = self._connections.get(user_id)
+            if conns:
+                conns.discard(ws)
+                if not conns:
+                    del self._connections[user_id]
+
+    async def push_to_user(self, user_id: str, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            targets = list(self._connections.get(user_id, set()))
+        if not targets:
+            return
+        msg = json.dumps(payload, default=str)
+        dead: list[WebSocket] = []
+        for ws in targets:
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            await self.disconnect(user_id, ws)
+
+
+ws_hub = NotificationWebSocketHub()
+
+
+@router.get("")
+async def list_notifications(
+    unread_only: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(Notification).where(Notification.user_id == auth.user.id)
+    if unread_only:
+        stmt = stmt.where(Notification.is_read.is_(False))
+    stmt = stmt.order_by(Notification.created_at.desc()).limit(limit)
+    res = await db.execute(stmt)
+
+    unread_count_res = await db.execute(
+        select(func.count(Notification.id)).where(
+            Notification.user_id == auth.user.id,
+            Notification.is_read.is_(False),
+        )
+    )
+    unread_count = int(unread_count_res.scalar_one())
+
+    return {
+        "unread_count": unread_count,
+        "items": [
+            {
+                "id": str(n.id),
+                "title": n.title,
+                "message": n.message,
+                "category": n.category,
+                "severity": n.severity,
+                "is_read": n.is_read,
+                "metadata": n.metadata_json,
+                "created_at": n.created_at.isoformat(),
+            }
+            for n in res.scalars().all()
+        ],
+    }
+
+
+@router.post("/{notification_id}/read")
+async def mark_notification_read(
+    notification_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    n = await db.get(Notification, notification_id)
+    if n is None or n.user_id != auth.user.id:
+        raise NotFoundError("NOTIFICATION_NOT_FOUND", "Notification not found.")
+    n.is_read = True
+    await db.commit()
+    return {"id": str(n.id), "is_read": True}
+
+
+@router.post("/read-all")
+async def mark_all_read(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    await db.execute(
+        update(Notification)
+        .where(Notification.user_id == auth.user.id, Notification.is_read.is_(False))
+        .values(is_read=True)
+    )
+    await db.commit()
+    return {"status": "all_marked_read"}
+
+
+async def notifications_websocket_endpoint(ws: WebSocket, token: str = Query(...)) -> None:
+    try:
+        payload = decode_access_token(token, expected_scope="access")
+        user_id = str(payload["sub"])
+    except Exception:
+        await ws.close(code=4401)
+        return
+
+    await ws_hub.connect(user_id, ws)
+    try:
+        await ws.send_json({"type": "CONNECTED", "user_id": user_id})
+        while True:
+            # Keep socket alive and allow ping/pong heartbeats from client
+            data = await ws.receive_text()
+            if data == "ping":
+                await ws.send_text("pong")
+    except WebSocketDisconnect:
+        await ws_hub.disconnect(user_id, ws)
+    except Exception:
+        await ws_hub.disconnect(user_id, ws)

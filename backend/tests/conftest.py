@@ -1,0 +1,197 @@
+"""Pytest fixtures for real PostgreSQL 18 + FastAPI ASGI integration and concurrency tests."""
+import os
+import socket
+import subprocess
+import time
+import uuid
+from collections.abc import AsyncGenerator
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+os.environ.setdefault("APP_ENV", "test")
+os.environ.setdefault("ENABLE_DEV_OTP_ECHO", "true")
+os.environ.setdefault("ENABLE_BACKGROUND_WORKERS", "false")
+os.environ.setdefault(
+    "DATABASE_URL",
+    "postgresql+asyncpg://nexora@127.0.0.1:55433/nexora_wallet",
+)
+os.environ.setdefault(
+    "DATABASE_SYNC_URL",
+    "postgresql+psycopg://nexora@127.0.0.1:55433/nexora_wallet",
+)
+
+import nexora.models  # noqa: F401
+from nexora.core.config import get_settings
+from nexora.core.database import (
+    Base,
+    configure_database,
+    dispose_database,
+    get_engine,
+    get_session_factory,
+)
+from nexora.core.db_triggers import PG_INVARIANT_STATEMENTS
+from nexora.main import create_app
+
+
+def _port_open(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.4)
+        return s.connect_ex((host, port)) == 0
+
+
+def _ensure_local_postgres_running() -> subprocess.Popen | None:
+    """Ensure local scratch PostgreSQL 18 test instance on port 55433 is running if no external DB is active."""
+    if os.getenv("CI") == "true":
+        return None
+    pg_bin = r"C:\Program Files\PostgreSQL\18\bin"
+    pg_dir = r"C:\Users\deept\.gemini\antigravity\brain\f4605367-dbf2-4c96-8feb-ebb6fc20800e\scratch\pgdata"
+    pg_sock = r"C:\Users\deept\.gemini\antigravity\brain\f4605367-dbf2-4c96-8feb-ebb6fc20800e\scratch"
+    pg_log = os.path.join(pg_sock, "pg_pytest.log")
+    if not os.path.exists(os.path.join(pg_bin, "postgres.exe")):
+        return None
+
+    proc: subprocess.Popen | None = None
+    if not _port_open("127.0.0.1", 55433):
+        if not os.path.exists(pg_dir):
+            subprocess.run(
+                [os.path.join(pg_bin, "initdb.exe"), "-D", pg_dir, "-U", "nexora", "--auth=trust", "--encoding=UTF8"],
+                check=True,
+            )
+        log_fp = open(pg_log, "a", encoding="utf-8")
+        proc = subprocess.Popen(
+            [os.path.join(pg_bin, "postgres.exe"), "-D", pg_dir, "-p", "55433", "-k", pg_sock],
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+        )
+
+    for _ in range(100):
+        rc = subprocess.run(
+            [os.path.join(pg_bin, "pg_isready.exe"), "-h", "127.0.0.1", "-p", "55433", "-U", "nexora"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        if rc == 0:
+            break
+        time.sleep(0.15)
+
+    exists_rc = subprocess.run(
+        [
+            os.path.join(pg_bin, "psql.exe"),
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "55433",
+            "-U",
+            "nexora",
+            "-d",
+            "postgres",
+            "-tAc",
+            "SELECT 1 FROM pg_database WHERE datname='nexora_wallet'",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if exists_rc.stdout.strip() != "1":
+        subprocess.run(
+            [os.path.join(pg_bin, "createdb.exe"), "-h", "127.0.0.1", "-p", "55433", "-U", "nexora", "nexora_wallet"],
+            check=True,
+        )
+    return proc
+
+
+@pytest_asyncio.fixture(scope="session")
+async def prepare_database() -> AsyncGenerator[None, None]:
+    pg_proc = _ensure_local_postgres_running()
+    settings = get_settings()
+    configure_database(settings.database_url)
+    engine = get_engine()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+        for stmt in PG_INVARIANT_STATEMENTS:
+            await conn.execute(text(stmt))
+    try:
+        yield
+    finally:
+        await dispose_database()
+        if pg_proc is not None:
+            pg_proc.terminate()
+            try:
+                pg_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pg_proc.kill()
+
+
+@pytest_asyncio.fixture
+async def clean_db(prepare_database: None) -> AsyncGenerator[None, None]:
+    factory = get_session_factory()
+    async with factory() as session:
+        table_names = [t.name for t in reversed(Base.metadata.sorted_tables)]
+        if table_names:
+            joined = ", ".join(table_names)
+            await session.execute(text(f"TRUNCATE TABLE {joined} RESTART IDENTITY CASCADE"))
+            await session.commit()
+    yield
+
+
+@pytest_asyncio.fixture
+async def client(clean_db: None) -> AsyncGenerator[AsyncClient, None]:
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        yield ac
+
+
+async def register_and_login(
+    client: AsyncClient,
+    *,
+    email: str,
+    phone: str,
+    full_name: str,
+    password: str = "StrongPass@123",
+    currency: str = "INR",
+) -> dict:
+    resp = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "phone": phone,
+            "full_name": full_name,
+            "password": password,
+            "currency": currency,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def fund_wallet_instant(
+    client: AsyncClient,
+    *,
+    token: str,
+    amount_minor: int,
+    currency: str = "INR",
+    wallet_id: str | None = None,
+    sim_mode: str = "SUCCESS",
+) -> dict:
+    body: dict = {
+        "amount_minor": amount_minor,
+        "currency": currency,
+        "method_type": "BANK_ACCOUNT",
+        "sim_mode": sim_mode,
+    }
+    if wallet_id:
+        body["wallet_id"] = wallet_id
+    resp = await client.post(
+        "/api/v1/funding",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Idempotency-Key": str(uuid.uuid4()),
+        },
+        json=body,
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()

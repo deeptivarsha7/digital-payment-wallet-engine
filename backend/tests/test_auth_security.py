@@ -1,0 +1,178 @@
+"""Security tests: Auth, Refresh Token Rotation/Reuse, Lockout, MFA, IDOR, RBAC, Forged Webhooks."""
+import uuid
+
+import pyotp
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import update
+
+from nexora.core.database import get_session_factory
+from nexora.modules.user.models import User
+from tests.conftest import register_and_login
+
+
+@pytest.mark.asyncio
+async def test_auth_refresh_rotation_and_reuse_revokes_family(client: AsyncClient):
+    reg = await register_and_login(
+        client, email="alice.sec@nexora.dev", phone="+919111111111", full_name="Alice Sec"
+    )
+    rt1 = reg["refresh_token"]
+    at1 = reg["access_token"]
+
+    r1 = await client.post("/api/v1/auth/refresh", json={"refresh_token": rt1})
+    assert r1.status_code == 200
+    rt2 = r1.json()["refresh_token"]
+    at2 = r1.json()["access_token"]
+    assert rt2 != rt1
+
+    replay = await client.post("/api/v1/auth/refresh", json={"refresh_token": rt1})
+    assert replay.status_code == 401
+    assert replay.json()["error"]["code"] == "TOKEN_REUSE_DETECTED"
+
+    r2 = await client.post("/api/v1/auth/refresh", json={"refresh_token": rt2})
+    assert r2.status_code == 401
+    me = await client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {at2}"})
+    assert me.status_code == 401
+    me1 = await client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {at1}"})
+    assert me1.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_account_lockout_and_mfa_flow(client: AsyncClient):
+    reg = await register_and_login(
+        client, email="mfa.user@nexora.dev", phone="+919111111112", full_name="MFA User"
+    )
+    token = reg["access_token"]
+
+    setup = await client.post("/api/v1/auth/mfa/setup", headers={"Authorization": f"Bearer {token}"})
+    assert setup.status_code == 200
+    secret = setup.json()["secret"]
+    enable = await client.post(
+        "/api/v1/auth/mfa/enable",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"code": pyotp.TOTP(secret).now()},
+    )
+    assert enable.status_code == 200 and enable.json()["mfa_enabled"] is True
+
+    no_mfa = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "mfa.user@nexora.dev", "password": "StrongPass@123"},
+    )
+    assert no_mfa.status_code == 401
+    assert no_mfa.json()["error"]["code"] == "MFA_REQUIRED"
+
+    ok_mfa = await client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "mfa.user@nexora.dev",
+            "password": "StrongPass@123",
+            "totp_code": pyotp.TOTP(secret).now(),
+        },
+    )
+    assert ok_mfa.status_code == 200
+
+    for _ in range(5):
+        await client.post(
+            "/api/v1/auth/login",
+            json={"email": "mfa.user@nexora.dev", "password": "WrongPassword!"},
+        )
+    locked = await client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "mfa.user@nexora.dev",
+            "password": "StrongPass@123",
+            "totp_code": pyotp.TOTP(secret).now(),
+        },
+    )
+    assert locked.status_code == 403
+    assert locked.json()["error"]["code"] == "ACCOUNT_LOCKED"
+
+
+@pytest.mark.asyncio
+async def test_idor_rbac_and_forged_webhook_blocked(client: AsyncClient):
+    u1 = await register_and_login(
+        client, email="u1@nexora.dev", phone="+919111111113", full_name="User One"
+    )
+    u2 = await register_and_login(
+        client, email="u2@nexora.dev", phone="+919111111114", full_name="User Two"
+    )
+
+    idor_bal = await client.get(
+        f"/api/v1/wallets/{u1['default_wallet_id']}/balance",
+        headers={"Authorization": f"Bearer {u2['access_token']}"},
+    )
+    assert idor_bal.status_code == 403
+
+    idor_freeze = await client.post(
+        f"/api/v1/wallets/{u1['default_wallet_id']}/freeze",
+        headers={"Authorization": f"Bearer {u2['access_token']}"},
+        json={"reason": "malicious"},
+    )
+    assert idor_freeze.status_code == 403
+
+    admin_attempt = await client.get(
+        "/api/v1/admin/overview",
+        headers={"Authorization": f"Bearer {u1['access_token']}"},
+    )
+    assert admin_attempt.status_code == 403
+
+    forged = await client.post(
+        "/api/v1/webhooks/provider",
+        headers={"X-Nexora-Timestamp": "1700000000", "X-Nexora-Signature": "bad"},
+        json={"provider_event_id": "evt-forged", "provider_reference": "FND-123", "status": "SUCCEEDED"},
+    )
+    assert forged.status_code == 401
+
+    assert admin_attempt.headers.get("X-Content-Type-Options") == "nosniff"
+    assert admin_attempt.headers.get("X-Frame-Options") == "DENY"
+    assert admin_attempt.headers.get("X-Request-ID") is not None
+
+    factory = get_session_factory()
+    async with factory() as db:
+        await db.execute(update(User).where(User.id == uuid.UUID(u1["user"]["id"])).values(role="ADMIN"))
+        await db.commit()
+    ok_admin = await client.get(
+        "/api/v1/admin/overview",
+        headers={"Authorization": f"Bearer {u1['access_token']}"},
+    )
+    assert ok_admin.status_code == 200
+
+    # Resend & verify phone OTP + authorized wallet freeze & step-up unfreeze
+    otp_res = await client.post(
+        "/api/v1/auth/resend-otp?channel=phone",
+        headers={"Authorization": f"Bearer {u2['access_token']}"},
+    )
+    assert otp_res.status_code == 200
+    ver_res = await client.post(
+        "/api/v1/auth/verify-otp",
+        headers={"Authorization": f"Bearer {u2['access_token']}"},
+        json={"channel": "phone", "otp": otp_res.json()["dev_otp"]},
+    )
+    assert ver_res.status_code == 200 and ver_res.json()["phone_verified"] is True
+
+    frz = await client.post(
+        f"/api/v1/wallets/{u2['default_wallet_id']}/freeze",
+        headers={"Authorization": f"Bearer {u2['access_token']}"},
+        json={"reason": "Lost phone temporarily"},
+    )
+    assert frz.status_code == 200 and frz.json()["status"] == "FROZEN"
+
+    unfrz_no_step = await client.post(
+        f"/api/v1/wallets/{u2['default_wallet_id']}/unfreeze",
+        headers={"Authorization": f"Bearer {u2['access_token']}"},
+    )
+    assert unfrz_no_step.status_code == 428
+
+    step = await client.post(
+        "/api/v1/auth/step-up",
+        headers={"Authorization": f"Bearer {u2['access_token']}"},
+        json={"password": "StrongPass@123"},
+    )
+    unfrz_ok = await client.post(
+        f"/api/v1/wallets/{u2['default_wallet_id']}/unfreeze",
+        headers={
+            "Authorization": f"Bearer {u2['access_token']}",
+            "X-Step-Up-Token": step.json()["step_up_token"],
+        },
+    )
+    assert unfrz_ok.status_code == 200 and unfrz_ok.json()["status"] == "ACTIVE"

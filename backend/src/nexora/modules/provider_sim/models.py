@@ -1,0 +1,51 @@
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, String
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from nexora.core.database import Base
+from nexora.modules.user.models import utcnow
+
+
+class ProviderTransaction(Base):
+    """Authoritative simulated external payment gateway / bank settlement record."""
+
+    __tablename__ = "provider_transactions"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="chk_provider_tx_amount_pos"),
+        CheckConstraint("operation_type IN ('FUNDING','WITHDRAWAL')", name="chk_provider_op_type"),
+        CheckConstraint("status IN ('PENDING','SUCCEEDED','FAILED','UNKNOWN')", name="chk_provider_tx_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    provider_reference: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    operation_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    internal_transaction_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")
+    sim_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="SUCCESS")
+    failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class WebhookEvent(Base):
+    __tablename__ = "webhook_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    provider_event_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    provider_reference: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    signature_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    processing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="RECEIVED")
+    error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

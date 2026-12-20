@@ -1,0 +1,59 @@
+import uuid
+
+from fastapi import APIRouter, Depends, Header
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, EmailStr, Field
+
+from nexora.core.database import get_session_factory, run_with_deadlock_retry
+from nexora.core.enums import SpendingCategory
+from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.transfer.service import execute_p2p_transfer
+from nexora.modules.user.models import User
+
+router = APIRouter(prefix="/transfers", tags=["Transfers"])
+
+
+class TransferRequest(BaseModel):
+    recipient_id: uuid.UUID | None = None
+    recipient_email: EmailStr | None = None
+    source_wallet_id: uuid.UUID | None = None
+    amount_minor: int = Field(gt=0)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    description: str | None = Field(default=None, max_length=255)
+    category: str = Field(default=SpendingCategory.TRANSFERS.value, max_length=32)
+
+
+@router.post("", status_code=201)
+async def create_transfer(
+    body: TransferRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    factory = get_session_factory()
+
+    async def _run() -> tuple[int, dict]:
+        async with factory() as session:
+            try:
+                sender = await session.get(User, auth.user.id)
+                assert sender is not None
+                status_code, payload = await execute_p2p_transfer(
+                    session,
+                    sender_user=sender,
+                    idempotency_key=idempotency_key,
+                    amount_minor=body.amount_minor,
+                    currency=body.currency,
+                    recipient_id=body.recipient_id,
+                    recipient_email=body.recipient_email,
+                    source_wallet_id=body.source_wallet_id,
+                    description=body.description,
+                    category=body.category,
+                    step_up_verified=auth.step_up_verified,
+                )
+                await session.commit()
+                return status_code, payload
+            except Exception:
+                await session.rollback()
+                raise
+
+    status_code, payload = await run_with_deadlock_retry(_run)
+    return JSONResponse(status_code=status_code, content=payload)

@@ -1,0 +1,83 @@
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from fastapi import Depends, Header, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from nexora.core.database import get_session_factory
+from nexora.core.enums import UserRole, UserStatus
+from nexora.core.exceptions import AuthenticationError, AuthorizationError
+from nexora.core.security import decode_access_token
+from nexora.modules.auth.models import UserSession
+from nexora.modules.user.models import User
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+@dataclass
+class AuthContext:
+    user: User
+    session: UserSession
+    role: UserRole
+    ip_address: str | None = None
+    step_up_verified: bool = False
+
+
+async def get_current_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
+) -> AuthContext:
+    if credentials is None or not credentials.credentials:
+        raise AuthenticationError("MISSING_TOKEN", "Bearer access token is required.")
+
+    payload = decode_access_token(credentials.credentials, expected_scope="access")
+    user_id = uuid.UUID(payload["sub"])
+    session_id = uuid.UUID(payload["sid"])
+
+    factory = get_session_factory()
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        if user is None:
+            raise AuthenticationError("USER_NOT_FOUND", "Authenticated user no longer exists.")
+        if user.status == UserStatus.SUSPENDED.value:
+            raise AuthorizationError("ACCOUNT_SUSPENDED", "Your account has been suspended.")
+        if user.status == UserStatus.LOCKED.value:
+            raise AuthorizationError("ACCOUNT_LOCKED", "Your account is temporarily locked.")
+
+        sess = await db.get(UserSession, session_id)
+        if sess is None or sess.is_revoked or sess.user_id != user.id:
+            raise AuthenticationError("SESSION_REVOKED", "Session has been revoked or expired.")
+        # Detach cleanly before returning connection to pool
+        db.expunge(user)
+        db.expunge(sess)
+
+    step_up_ok = False
+    if x_step_up_token:
+        step_payload = decode_access_token(x_step_up_token, expected_scope="step_up")
+        if step_payload.get("sub") == str(user.id):
+            step_up_ok = True
+
+    ip_addr = request.client.host if request.client else None
+    return AuthContext(
+        user=user,
+        session=sess,
+        role=UserRole(user.role),
+        ip_address=ip_addr,
+        step_up_verified=step_up_ok,
+    )
+
+
+def require_roles(*allowed_roles: UserRole) -> Callable[[AuthContext], AuthContext]:
+    allowed_set = frozenset(allowed_roles)
+
+    async def _dependency(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
+        if auth.role not in allowed_set:
+            raise AuthorizationError(
+                "INSUFFICIENT_ROLE",
+                f"Role '{auth.role.value}' is not authorized for this resource.",
+            )
+        return auth
+
+    return _dependency

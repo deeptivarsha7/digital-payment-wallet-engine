@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Node / Frontend
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Environments & Secrets
+.env
+.env.local
+*.pem
+*.key
+
+# Local scratch / IDE
+.local/
+.vscode/
+.idea/
+*.log
+*.db
+*.sqlite3
+.DS_Store
+Thumbs.db

@@ -1,0 +1,80 @@
+name: NexaPay CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nexora
+          POSTGRES_PASSWORD: nexora_test_pass
+          POSTGRES_DB: nexora_wallet_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt
+      - name: Lint with Ruff
+        working-directory: backend
+        run: ruff check src tests alembic
+      - name: Verify Alembic migration lifecycle & pytest suite
+        working-directory: backend
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql+asyncpg://nexora:nexora_test_pass@localhost:5432/nexora_wallet_test
+          DATABASE_SYNC_URL: postgresql+psycopg://nexora:nexora_test_pass@localhost:5432/nexora_wallet_test
+          REDIS_ENABLED: "true"
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+          pytest -v --tb=short
+      - name: Verify standalone reconciliation worker smoke check
+        working-directory: backend
+        env:
+          PYTHONPATH: src
+          DATABASE_URL: postgresql+asyncpg://nexora:nexora_test_pass@localhost:5432/nexora_wallet_test
+          DATABASE_SYNC_URL: postgresql+psycopg://nexora:nexora_test_pass@localhost:5432/nexora_wallet_test
+        run: python -m nexora.workers.reconciler --once --strict
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install, Typecheck & Build Frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build

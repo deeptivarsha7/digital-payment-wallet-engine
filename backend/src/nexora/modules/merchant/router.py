@@ -1,0 +1,502 @@
+import secrets
+import uuid
+
+from fastapi import APIRouter, Depends, Header
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from nexora.core.database import get_db, get_session_factory, run_with_deadlock_retry
+from nexora.core.enums import (
+    ADMIN_ROLES,
+    EntryType,
+    LedgerAccountType,
+    SpendingCategory,
+    TransactionStatus,
+    TransactionType,
+    UserRole,
+    WalletStatus,
+)
+from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
+from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.modules.audit.service import record_audit_log
+from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
+from nexora.modules.ledger.service import (
+    LedgerLeg,
+    OutboxEventSpec,
+    ensure_system_accounts,
+    generate_reference,
+    get_wallet_accounts,
+    post_double_entry_transaction,
+)
+from nexora.modules.merchant.models import Merchant, MerchantPaymentLink, MerchantSettlement
+from nexora.modules.risk.service import evaluate_outgoing_risk
+from nexora.modules.user.models import User
+from nexora.modules.wallet.models import Wallet
+from nexora.modules.wallet.service import (
+    create_wallet_for_user,
+    get_default_wallet_for_user,
+    serialize_wallet,
+)
+
+merchants_router = APIRouter(prefix="/merchants", tags=["Merchants"])
+merchant_payments_router = APIRouter(prefix="/merchant-payments", tags=["Merchant Payments"])
+
+
+class RegisterMerchantRequest(BaseModel):
+    business_name: str = Field(min_length=2, max_length=150)
+    category: SpendingCategory = SpendingCategory.MERCHANT_RETAIL
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    webhook_url: str | None = Field(default=None, max_length=300)
+
+
+class CreatePaymentLinkRequest(BaseModel):
+    amount_minor: int | None = Field(default=None, gt=0)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    description: str | None = Field(default=None, max_length=255)
+
+
+class PayMerchantRequest(BaseModel):
+    merchant_id: uuid.UUID | None = None
+    merchant_code: str | None = None
+    payment_link_reference: str | None = None
+    source_wallet_id: uuid.UUID | None = None
+    amount_minor: int | None = Field(default=None, gt=0)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    description: str | None = Field(default=None, max_length=255)
+
+
+class SettleMerchantRequest(BaseModel):
+    amount_minor: int = Field(gt=0)
+
+
+@merchants_router.get("")
+async def list_merchants(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(select(Merchant).order_by(Merchant.created_at.desc()))
+    items = []
+    for m in res.scalars().all():
+        wallet = await db.get(Wallet, m.wallet_id)
+        wallet_info = (
+            await serialize_wallet(db, wallet)
+            if wallet and (m.owner_user_id == auth.user.id or auth.role in ADMIN_ROLES)
+            else None
+        )
+        items.append(
+            {
+                "id": str(m.id),
+                "merchant_code": m.merchant_code,
+                "business_name": m.business_name,
+                "category": m.category,
+                "status": m.status,
+                "wallet_id": str(m.wallet_id),
+                "owner_user_id": str(m.owner_user_id),
+                "is_mine": m.owner_user_id == auth.user.id,
+                "wallet": wallet_info,
+                "created_at": m.created_at.isoformat(),
+            }
+        )
+    return {"items": items}
+
+
+@merchants_router.post("", status_code=201)
+async def register_merchant(
+    body: RegisterMerchantRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    spec = validate_currency(body.currency)
+    code = f"MRC-{secrets.token_hex(4).upper()}"
+    merchant_wallet = await create_wallet_for_user(
+        db,
+        user_id=auth.user.id,
+        currency=spec.code,
+        label=f"Merchant: {body.business_name.strip()[:40]}",
+        is_default=False,
+    )
+    merchant = Merchant(
+        owner_user_id=auth.user.id,
+        wallet_id=merchant_wallet.id,
+        merchant_code=code,
+        business_name=body.business_name.strip(),
+        category=body.category.value,
+        status="ACTIVE",
+        webhook_url=body.webhook_url,
+    )
+    db.add(merchant)
+    user = await db.get(User, auth.user.id)
+    if user and user.role == UserRole.CUSTOMER.value:
+        user.role = UserRole.MERCHANT.value
+    await db.flush()
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action="MERCHANT_REGISTERED",
+        target_type="MERCHANT",
+        target_id=str(merchant.id),
+        new_state={"merchant_code": code, "business_name": merchant.business_name},
+    )
+    await db.commit()
+    return {
+        "id": str(merchant.id),
+        "merchant_code": merchant.merchant_code,
+        "business_name": merchant.business_name,
+        "category": merchant.category,
+        "status": merchant.status,
+        "wallet_id": str(merchant.wallet_id),
+        "wallet": await serialize_wallet(db, merchant_wallet),
+        "created_at": merchant.created_at.isoformat(),
+    }
+
+
+@merchants_router.get("/{merchant_id}/payment-links")
+async def list_payment_links(
+    merchant_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    merchant = await db.get(Merchant, merchant_id)
+    if merchant is None:
+        raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
+    res = await db.execute(
+        select(MerchantPaymentLink)
+        .where(MerchantPaymentLink.merchant_id == merchant.id)
+        .order_by(MerchantPaymentLink.created_at.desc())
+    )
+    return {
+        "items": [
+            {
+                "id": str(pl.id),
+                "reference": pl.reference,
+                "amount_minor": pl.amount_minor,
+                "amount_formatted": format_minor(pl.amount_minor, pl.currency) if pl.amount_minor else None,
+                "currency": pl.currency,
+                "description": pl.description,
+                "qr_payload": pl.qr_payload,
+                "status": pl.status,
+                "created_at": pl.created_at.isoformat(),
+            }
+            for pl in res.scalars().all()
+        ]
+    }
+
+
+@merchants_router.post("/{merchant_id}/payment-links", status_code=201)
+async def create_payment_link(
+    merchant_id: uuid.UUID,
+    body: CreatePaymentLinkRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    merchant = await db.get(Merchant, merchant_id)
+    if merchant is None:
+        raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
+    if merchant.owner_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
+        raise AuthorizationError("FORBIDDEN", "Only the merchant owner can create payment links.")
+    spec = validate_currency(body.currency)
+    ref = generate_reference("MPL")
+    amt_part = f"&am={body.amount_minor}" if body.amount_minor else ""
+    qr_payload = f"nxpay://pay?mc={merchant.merchant_code}&ref={ref}&cu={spec.code}{amt_part}"
+    link = MerchantPaymentLink(
+        merchant_id=merchant.id,
+        reference=ref,
+        amount_minor=body.amount_minor,
+        currency=spec.code,
+        description=body.description or f"Pay {merchant.business_name}",
+        qr_payload=qr_payload,
+        status="ACTIVE",
+    )
+    db.add(link)
+    await db.commit()
+    return {
+        "id": str(link.id),
+        "merchant_id": str(merchant.id),
+        "merchant_code": merchant.merchant_code,
+        "reference": link.reference,
+        "amount_minor": link.amount_minor,
+        "currency": link.currency,
+        "description": link.description,
+        "qr_payload": link.qr_payload,
+        "status": link.status,
+        "created_at": link.created_at.isoformat(),
+    }
+
+
+@merchants_router.post("/{merchant_id}/settlements", status_code=201)
+async def settle_merchant_wallet(
+    merchant_id: uuid.UUID,
+    body: SettleMerchantRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    merchant = await db.get(Merchant, merchant_id)
+    if merchant is None:
+        raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
+    if merchant.owner_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
+        raise AuthorizationError("FORBIDDEN", "Not authorized to settle this merchant.")
+
+    wallet = await db.get(Wallet, merchant.wallet_id)
+    assert wallet is not None
+    validate_positive_minor(body.amount_minor)
+
+    idem = await acquire_idempotency(
+        db,
+        user_id=auth.user.id,
+        operation="MERCHANT_SETTLEMENT",
+        idempotency_key=idempotency_key,
+        payload={"merchant_id": str(merchant_id), "amount_minor": body.amount_minor},
+    )
+    if not idem.is_new and idem.replay_body is not None:
+        return JSONResponse(
+            status_code=idem.replay_status_code or 200,
+            content={**idem.replay_body, "idempotent_replay": True},
+        )
+
+    sys_accounts = await ensure_system_accounts(db, wallet.currency, shard_key=wallet.id)
+    clearing = sys_accounts[LedgerAccountType.SYSTEM_SETTLEMENT_CLEARING]
+    m_avail, _ = await get_wallet_accounts(db, wallet.id)
+    bank_ref = generate_reference("STL")
+
+    tx = await post_double_entry_transaction(
+        db,
+        tx_type=TransactionType.MERCHANT_SETTLEMENT,
+        status=TransactionStatus.SUCCEEDED,
+        currency=wallet.currency,
+        amount_minor=body.amount_minor,
+        legs=[
+            LedgerLeg(
+                account_id=m_avail.id,
+                entry_type=EntryType.DEBIT,
+                amount_minor=body.amount_minor,
+                description=f"Merchant settlement payout {bank_ref}",
+            ),
+            LedgerLeg(
+                account_id=clearing.id,
+                entry_type=EntryType.CREDIT,
+                amount_minor=body.amount_minor,
+                description=f"Simulated external bank settlement {bank_ref}",
+            ),
+        ],
+        initiator_user_id=auth.user.id,
+        source_wallet_id=wallet.id,
+        external_reference=bank_ref,
+        category=SpendingCategory.WITHDRAWAL.value,
+        description=f"Merchant payout settlement for {merchant.business_name}",
+        metadata={"merchant_id": str(merchant.id), "bank_reference": bank_ref},
+        actor_id=auth.user.id,
+        transition_reason="Merchant settlement posted to clearing account",
+    )
+    settlement = MerchantSettlement(
+        merchant_id=merchant.id,
+        transaction_id=tx.id,
+        amount_minor=body.amount_minor,
+        currency=wallet.currency,
+        bank_reference=bank_ref,
+        status="SUCCEEDED",
+    )
+    db.add(settlement)
+    resp = {
+        "settlement_id": str(settlement.id),
+        "transaction_id": str(tx.id),
+        "reference": tx.reference,
+        "bank_reference": bank_ref,
+        "amount_minor": body.amount_minor,
+        "amount_formatted": format_minor(body.amount_minor, wallet.currency),
+        "currency": wallet.currency,
+        "status": "SUCCEEDED",
+        "idempotent_replay": False,
+    }
+    await complete_idempotency(
+        db,
+        record_id=idem.record.id,
+        resource_id=tx.id,
+        status_code=201,
+        response_body=resp,
+    )
+    await db.commit()
+    return JSONResponse(status_code=201, content=resp)
+
+
+@merchant_payments_router.post("", status_code=201)
+async def pay_merchant(
+    body: PayMerchantRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    factory = get_session_factory()
+
+    async def _run() -> tuple[int, dict]:
+        async with factory() as session:
+            try:
+                idem = await acquire_idempotency(
+                    session,
+                    user_id=auth.user.id,
+                    operation="MERCHANT_PAYMENT",
+                    idempotency_key=idempotency_key,
+                    payload=body.model_dump(mode="json"),
+                )
+                if not idem.is_new and idem.replay_body is not None:
+                    await session.commit()
+                    return idem.replay_status_code or 200, {**idem.replay_body, "idempotent_replay": True}
+
+                link = None
+                merchant = None
+                if body.payment_link_reference:
+                    link_res = await session.execute(
+                        select(MerchantPaymentLink)
+                        .where(MerchantPaymentLink.reference == body.payment_link_reference.strip())
+                        .with_for_update()
+                    )
+                    link = link_res.scalar_one_or_none()
+                    if link is None:
+                        raise NotFoundError("PAYMENT_LINK_NOT_FOUND", "Merchant payment link not found.")
+                    if link.status != "ACTIVE":
+                        raise ConflictError("PAYMENT_LINK_INACTIVE", f"Payment link is '{link.status}'.")
+                    merchant = await session.get(Merchant, link.merchant_id)
+                elif body.merchant_id:
+                    merchant = await session.get(Merchant, body.merchant_id)
+                elif body.merchant_code:
+                    m_res = await session.execute(
+                        select(Merchant).where(Merchant.merchant_code == body.merchant_code.strip().upper())
+                    )
+                    merchant = m_res.scalar_one_or_none()
+                else:
+                    raise ValidationError(
+                        "MERCHANT_REQUIRED",
+                        "Provide merchant_id, merchant_code, or payment_link_reference.",
+                    )
+
+                if merchant is None:
+                    raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
+                if merchant.status != "ACTIVE":
+                    raise ConflictError("MERCHANT_SUSPENDED", "Merchant is currently suspended.")
+                if merchant.owner_user_id == auth.user.id:
+                    raise ValidationError("SELF_MERCHANT_PAYMENT", "Cannot pay your own merchant wallet.")
+
+                merchant_wallet = await session.get(Wallet, merchant.wallet_id)
+                assert merchant_wallet is not None
+                if merchant_wallet.status in (WalletStatus.SUSPENDED.value, WalletStatus.CLOSED.value):
+                    raise ConflictError("MERCHANT_WALLET_UNAVAILABLE", "Merchant wallet cannot accept payments.")
+
+                spec = validate_currency(link.currency if link else body.currency)
+                if merchant_wallet.currency != spec.code:
+                    raise ValidationError(
+                        "CURRENCY_MISMATCH",
+                        f"Merchant accepts {merchant_wallet.currency}, not {spec.code}.",
+                    )
+
+                amount_minor = link.amount_minor if (link and link.amount_minor) else body.amount_minor
+                if amount_minor is None:
+                    raise ValidationError("AMOUNT_REQUIRED", "Amount in minor units is required.")
+                validate_positive_minor(amount_minor)
+
+                payer_wallet = (
+                    await session.get(Wallet, body.source_wallet_id)
+                    if body.source_wallet_id
+                    else await get_default_wallet_for_user(session, user_id=auth.user.id, currency=spec.code)
+                )
+                if payer_wallet is None or payer_wallet.user_id != auth.user.id:
+                    raise AuthorizationError("WALLET_ACCESS_DENIED", "Invalid source wallet.")
+
+                risk_res = await evaluate_outgoing_risk(
+                    session,
+                    user_id=auth.user.id,
+                    wallet=payer_wallet,
+                    operation="MERCHANT_PAYMENT",
+                    amount_minor=amount_minor,
+                    currency=spec.code,
+                    destination_wallet_id=merchant_wallet.id,
+                    step_up_verified=auth.step_up_verified,
+                    enforce=True,
+                )
+
+                payer_avail, _ = await get_wallet_accounts(session, payer_wallet.id)
+                merch_avail, _ = await get_wallet_accounts(session, merchant_wallet.id)
+
+                desc = body.description or (link.description if link else f"Payment to {merchant.business_name}")
+                tx = await post_double_entry_transaction(
+                    session,
+                    tx_type=TransactionType.MERCHANT_PAYMENT,
+                    status=TransactionStatus.SUCCEEDED,
+                    currency=spec.code,
+                    amount_minor=amount_minor,
+                    legs=[
+                        LedgerLeg(
+                            account_id=payer_avail.id,
+                            entry_type=EntryType.DEBIT,
+                            amount_minor=amount_minor,
+                            description=f"Merchant payment to {merchant.business_name}",
+                        ),
+                        LedgerLeg(
+                            account_id=merch_avail.id,
+                            entry_type=EntryType.CREDIT,
+                            amount_minor=amount_minor,
+                            description=f"Merchant receipt from {auth.user.full_name}",
+                        ),
+                    ],
+                    initiator_user_id=auth.user.id,
+                    source_wallet_id=payer_wallet.id,
+                    destination_wallet_id=merchant_wallet.id,
+                    category=merchant.category,
+                    description=desc,
+                    metadata={
+                        "merchant_id": str(merchant.id),
+                        "merchant_code": merchant.merchant_code,
+                        "merchant_name": merchant.business_name,
+                        "payment_link_reference": link.reference if link else None,
+                        "risk_assessment_id": str(risk_res.assessment.id),
+                    },
+                    actor_id=auth.user.id,
+                    transition_reason="Merchant payment committed",
+                    outbox_spec=OutboxEventSpec(
+                        aggregate_type="MERCHANT_PAYMENT",
+                        event_type="MERCHANT_PAYMENT_COMPLETED",
+                        topic="nexora.events.merchants",
+                        partition_key=str(merchant.id),
+                        payload={
+                            "payer_user_id": str(auth.user.id),
+                            "merchant_owner_user_id": str(merchant.owner_user_id),
+                            "merchant_id": str(merchant.id),
+                            "merchant_name": merchant.business_name,
+                            "amount_formatted": format_minor(amount_minor, spec.code),
+                        },
+                    ),
+                )
+                risk_res.assessment.transaction_id = tx.id
+                if link is not None:
+                    link.status = "PAID"
+
+                resp = {
+                    "transaction_id": str(tx.id),
+                    "reference": tx.reference,
+                    "merchant_id": str(merchant.id),
+                    "merchant_code": merchant.merchant_code,
+                    "business_name": merchant.business_name,
+                    "currency": tx.currency,
+                    "amount_minor": tx.amount_minor,
+                    "amount_formatted": format_minor(tx.amount_minor, tx.currency),
+                    "status": tx.status,
+                    "created_at": tx.created_at.isoformat(),
+                    "idempotent_replay": False,
+                }
+                await complete_idempotency(
+                    session,
+                    record_id=idem.record.id,
+                    resource_id=tx.id,
+                    status_code=201,
+                    response_body=resp,
+                )
+                await session.commit()
+                return 201, resp
+            except Exception:
+                await session.rollback()
+                raise
+
+    status_code, payload = await run_with_deadlock_retry(_run)
+    return JSONResponse(status_code=status_code, content=payload)

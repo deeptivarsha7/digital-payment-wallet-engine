@@ -1,0 +1,92 @@
+from functools import lru_cache
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PLACEHOLDER_SECRET_MARKERS = ("dev-only-", "change-me-")
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables and .env files."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "NexaPay"
+    app_env: str = "development"
+    debug: bool = True
+    api_v1_prefix: str = "/api/v1"
+
+    # Database
+    database_url: str = "postgresql+asyncpg://nexora:nexora_dev_pass@localhost:5432/nexora_wallet"
+    database_sync_url: str = "postgresql+psycopg://nexora:nexora_dev_pass@localhost:5432/nexora_wallet"
+    db_pool_size: int = 20
+    db_max_overflow: int = 30
+    db_echo: bool = False
+
+    # Redis
+    redis_enabled: bool = False
+    redis_url: str = "redis://localhost:6379/0"
+
+    # Kafka
+    kafka_enabled: bool = False
+    kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_topic_prefix: str = "nexora.events"
+
+    # Security / Auth
+    jwt_secret_key: str = "dev-only-change-this-256-bit-nexora-secret-key-for-local-testing-2026"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 14
+    step_up_token_expire_minutes: int = 5
+    max_login_attempts: int = 5
+    lockout_minutes: int = 15
+    enable_dev_otp_echo: bool = True
+    strict_secret_validation: bool = False
+
+    # Provider webhook & simulator
+    provider_webhook_secret: str = "dev-only-provider-webhook-hmac-secret-2026"
+    provider_simulator_latency_ms: int = 10
+    webhook_replay_window_seconds: int = 300
+
+    # Rate limits & CORS
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+        ]
+    )
+    rate_limit_per_minute: int = 240
+    auth_rate_limit_per_minute: int = 40
+    max_request_body_bytes: int = 2 * 1024 * 1024  # 2 MiB
+
+    # Workers
+    outbox_poll_interval_seconds: float = 0.75
+    outbox_max_retries: int = 5
+    recurring_poll_interval_seconds: float = 15.0
+    enable_background_workers: bool = True
+
+    @model_validator(mode="after")
+    def _validate_security_posture(self) -> "Settings":
+        if len(self.jwt_secret_key) < 32:
+            raise ValueError("jwt_secret_key must be at least 32 characters for HS256 signing safety.")
+        if len(self.provider_webhook_secret) < 16:
+            raise ValueError("provider_webhook_secret must be at least 16 characters.")
+        if self.app_env.lower() == "production":
+            if self.enable_dev_otp_echo:
+                raise ValueError("enable_dev_otp_echo must be False when app_env is 'production'.")
+            if self.strict_secret_validation and any(
+                marker in s for s in (self.jwt_secret_key, self.provider_webhook_secret) for marker in _PLACEHOLDER_SECRET_MARKERS
+            ):
+                raise ValueError("Default placeholder secrets are forbidden in strict production mode.")
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached singleton Settings instance."""
+    return Settings()

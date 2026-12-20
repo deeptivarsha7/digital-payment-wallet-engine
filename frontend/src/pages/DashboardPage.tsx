@@ -1,0 +1,372 @@
+import React, { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import {
+  AlertTriangle,
+  ArrowDownLeft,
+  ArrowLeftRight,
+  ArrowUpRight,
+  Building2,
+  CreditCard,
+  ShieldCheck,
+  Wallet as WalletIcon,
+} from "lucide-react";
+import { AppLayout } from "../components/Layout";
+import { StatusBadge, toMinor } from "../components/StatusBadge";
+import { useAuth } from "../context/AuthContext";
+import { apiRequest } from "../services/api";
+import type { TransactionItem } from "../types";
+
+interface SpendingData {
+  currency: string;
+  total_spent_minor: number;
+  total_spent_formatted?: string;
+  categories: Array<{ category: string; spent_minor: number; spent_formatted: string; tx_count: number }>;
+  budgets: Array<{
+    id: string;
+    category: string;
+    utilization_percent: number;
+    over_budget: boolean;
+    spent_formatted: string;
+    monthly_limit_formatted: string;
+  }>;
+}
+
+export const DashboardPage: React.FC = () => {
+  const { user, wallets, notifications } = useAuth();
+  const [selectedWalletId, setSelectedWalletId] = useState<string>("");
+  const [txs, setTxs] = useState<TransactionItem[]>([]);
+  const [spending, setSpending] = useState<SpendingData | null>(null);
+  const [budgetCat, setBudgetCat] = useState("TRANSFERS");
+  const [budgetLimit, setBudgetLimit] = useState("15000");
+
+  const activeWallet = wallets.find((w) => w.id === selectedWalletId) || wallets.find((w) => w.is_default) || wallets[0];
+
+  const loadSpending = () => {
+    if (!activeWallet) return;
+    apiRequest<SpendingData>(`/analytics/spending?currency=${activeWallet.currency}`)
+      .then(setSpending)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    apiRequest<{ items: TransactionItem[] }>("/transactions?limit=8")
+      .then((res) => setTxs(res.items))
+      .catch(() => {});
+  }, [wallets]);
+
+  useEffect(loadSpending, [activeWallet]);
+
+  const pendingOrUnknown = txs.filter((t) => ["PENDING", "PROCESSING", "UNKNOWN"].includes(t.status));
+  const securityAlerts = notifications.filter((n) => n.category === "SECURITY" || n.severity === "ALERT").slice(0, 3);
+  const maxCat = Math.max(1, ...(spending?.categories.map((c) => c.spent_minor) || [1]));
+
+  return (
+    <AppLayout
+      title={`Welcome back, ${user?.full_name.split(" ")[0] || "there"}`}
+      subtitle="Overview of your wallet balances, holds, spending, and recent receipts"
+    >
+      {/* Primary Balance Card */}
+      <div className="card card-hero" style={{ marginBottom: 22, padding: 28 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 16, marginBottom: 18 }}>
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#cbd5e1", fontWeight: 600 }}>
+                <WalletIcon size={14} color="#93c5fd" />
+                {activeWallet ? `${activeWallet.label} (${activeWallet.wallet_reference})` : "Primary Wallet"}
+              </span>
+              {activeWallet && <StatusBadge status={activeWallet.status} />}
+            </div>
+            <div
+              className="tabular"
+              style={{ fontSize: 42, fontWeight: 800, letterSpacing: "-0.035em", color: "#ffffff" }}
+            >
+              {activeWallet?.available_formatted || "₹0.00"}
+            </div>
+          </div>
+
+          {wallets.length > 1 && (
+            <div style={{ minWidth: 230 }}>
+              <select
+                className="select"
+                value={activeWallet?.id || ""}
+                onChange={(e) => setSelectedWalletId(e.target.value)}
+              >
+                {wallets.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.currency} · {w.label} ({w.available_formatted})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        <div className="grid-3" style={{ gap: 12, marginBottom: 18 }}>
+          <div className="nx-stat-glass">
+            <div style={{ fontSize: 10.5, letterSpacing: "0.06em", color: "#94a3b8" }}>AVAILABLE TO SPEND</div>
+            <div className="tabular" style={{ fontSize: 17, fontWeight: 700, color: "#6ee7b7", marginTop: 3 }}>
+              {activeWallet?.available_formatted || "₹0.00"}
+            </div>
+          </div>
+          <div className="nx-stat-glass">
+            <div style={{ fontSize: 10.5, letterSpacing: "0.06em", color: "#94a3b8" }}>HELD (RESERVED)</div>
+            <div className="tabular" style={{ fontSize: 17, fontWeight: 700, color: "#fcd34d", marginTop: 3 }}>
+              {activeWallet?.held_formatted || "₹0.00"}
+            </div>
+          </div>
+          <div className="nx-stat-glass">
+            <div style={{ fontSize: 10.5, letterSpacing: "0.06em", color: "#94a3b8" }}>TOTAL LEDGER BALANCE</div>
+            <div className="tabular" style={{ fontSize: 17, fontWeight: 700, color: "#ffffff", marginTop: 3 }}>
+              {activeWallet?.total_formatted || "₹0.00"}
+            </div>
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            gap: 10,
+            flexWrap: "wrap",
+            paddingTop: 18,
+            borderTop: "1px solid rgba(255, 255, 255, 0.12)",
+          }}
+        >
+          <Link to="/add-money" className="btn btn-primary">
+            <ArrowDownLeft size={15} /> Add Money
+          </Link>
+          <Link to="/send" className="btn btn-secondary">
+            <ArrowUpRight size={15} /> Send
+          </Link>
+          <Link to="/requests" className="btn btn-secondary">
+            <ArrowLeftRight size={15} /> Request
+          </Link>
+          <Link to="/withdraw" className="btn btn-secondary">
+            <CreditCard size={15} /> Withdraw
+          </Link>
+          <Link to="/merchants" className="btn btn-secondary">
+            <Building2 size={15} /> Pay Merchant
+          </Link>
+        </div>
+      </div>
+
+      {/* Analytics & Account Status Grid */}
+      <div className="grid-2" style={{ marginBottom: 22 }}>
+        <div className="card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Monthly Spending Breakdown</h3>
+            <span className="tabular" style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-accent)" }}>
+              {spending?.total_spent_formatted || "₹0.00"}
+            </span>
+          </div>
+          {!spending || spending.categories.length === 0 ? (
+            <div className="surface-inset" style={{ padding: 14, color: "var(--text-muted)", fontSize: 13 }}>
+              No outgoing spending recorded this month yet. Categories will appear automatically as you pay or transfer funds.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+              {spending.categories.map((cat) => (
+                <div key={cat.category}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, marginBottom: 5 }}>
+                    <span style={{ fontWeight: 500 }}>
+                      {cat.category.replace(/_/g, " ")} ({cat.tx_count})
+                    </span>
+                    <span className="tabular" style={{ fontWeight: 700 }}>
+                      {cat.spent_formatted}
+                    </span>
+                  </div>
+                  <div style={{ height: 8, background: "#e2e8f0", borderRadius: 99, overflow: "hidden" }}>
+                    <div
+                      style={{
+                        height: "100%",
+                        width: `${Math.max(6, (cat.spent_minor / maxCat) * 100)}%`,
+                        borderRadius: 99,
+                        background: "linear-gradient(90deg, #2563eb 0%, #4f46e5 55%, #06b6d4 100%)",
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border-subtle)" }}>
+            <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 8 }}>Monthly Category Budgets</div>
+            {spending?.budgets && spending.budgets.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
+                {spending.budgets.map((b) => (
+                  <div key={b.id}>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 3 }}>
+                      <span style={{ fontWeight: 500 }}>{b.category.replace(/_/g, " ")}</span>
+                      <span className="tabular" style={{ fontWeight: 600, color: b.over_budget ? "var(--color-danger)" : "var(--color-success)" }}>
+                        {b.spent_formatted} / {b.monthly_limit_formatted} ({b.utilization_percent}%)
+                      </span>
+                    </div>
+                    <div style={{ height: 5, background: "#e2e8f0", borderRadius: 99, overflow: "hidden" }}>
+                      <div
+                        style={{
+                          height: "100%",
+                          width: `${Math.min(100, Math.max(4, b.utilization_percent))}%`,
+                          borderRadius: 99,
+                          background: b.over_budget ? "#e11d48" : "#059669",
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!activeWallet) return;
+                await apiRequest("/analytics/budgets", {
+                  method: "PUT",
+                  body: {
+                    category: budgetCat,
+                    currency: activeWallet.currency,
+                    monthly_limit_minor: toMinor(budgetLimit, activeWallet.currency),
+                  },
+                });
+                loadSpending();
+              }}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+            >
+              <select className="select" style={{ flex: "1 1 160px", padding: "7px 10px", fontSize: 12.5 }} value={budgetCat} onChange={(e) => setBudgetCat(e.target.value)}>
+                <option value="TRANSFERS">Transfers</option>
+                <option value="MERCHANT_RETAIL">Merchant & Retail</option>
+                <option value="FOOD_DINING">Food & Dining</option>
+                <option value="UTILITIES">Utilities & Bills</option>
+                <option value="TRAVEL">Travel</option>
+              </select>
+              <input className="input tabular" style={{ maxWidth: 110, padding: "6px 8px", fontSize: 12 }} type="number" min="1" value={budgetLimit} onChange={(e) => setBudgetLimit(e.target.value)} />
+              <button className="btn btn-secondary" style={{ padding: "6px 12px", fontSize: 12, whiteSpace: "nowrap" }} type="submit">
+                Set Budget
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <div className="card">
+          <h3 style={{ margin: "0 0 14px", fontSize: 16 }}>Pending Activity & Security</h3>
+          {pendingOrUnknown.length === 0 && securityAlerts.length === 0 ? (
+            <div className="surface-inset" style={{ padding: 16, display: "flex", alignItems: "center", gap: 10, color: "var(--color-success)", fontWeight: 600, fontSize: 13.5 }}>
+              <ShieldCheck size={18} /> Everything is settled cleanly and no security alerts require attention.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {pendingOrUnknown.map((t) => (
+                <Link
+                  key={t.id}
+                  to={`/transactions/${t.id}`}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "11px 13px",
+                    borderRadius: 12,
+                    background: "#fffbeb",
+                    border: "1px solid #fde68a",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{t.reference}</div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{t.description || t.tx_type}</div>
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <div className="tabular" style={{ fontWeight: 700 }}>{t.amount_formatted}</div>
+                    <StatusBadge status={t.status} />
+                  </div>
+                </Link>
+              ))}
+              {securityAlerts.map((a) => (
+                <div
+                  key={a.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 10,
+                    padding: "11px 13px",
+                    borderRadius: 12,
+                    background: "#eff6ff",
+                    border: "1px solid #bfdbfe",
+                  }}
+                >
+                  <AlertTriangle size={16} color="#1d4ed8" style={{ marginTop: 2 }} />
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{a.title}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{a.message}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Recent Transactions */}
+      <div className="card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Recent Activity</h3>
+            <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>Click any reference to view its verified receipt and ledger breakdown</div>
+          </div>
+          <Link to="/transactions" className="btn btn-secondary">
+            View All Activity
+          </Link>
+        </div>
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Reference</th>
+                <th>Type</th>
+                <th>Description</th>
+                <th>Status</th>
+                <th style={{ textAlign: "right" }}>Amount</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody>
+              {txs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ color: "var(--text-muted)", textAlign: "center", padding: 32 }}>
+                    No transactions yet. Use Add Money or Send Money above to make your first payment.
+                  </td>
+                </tr>
+              ) : (
+                txs.map((tx) => (
+                  <tr key={tx.id}>
+                    <td>
+                      <Link to={`/transactions/${tx.id}`} className="mono" style={{ color: "var(--text-accent)", fontWeight: 600 }}>
+                        {tx.reference}
+                      </Link>
+                    </td>
+                    <td>{tx.tx_type.replace(/_/g, " ")}</td>
+                    <td style={{ color: "var(--text-secondary)" }}>{tx.description || "-"}</td>
+                    <td>
+                      <StatusBadge status={tx.status} />
+                    </td>
+                    <td
+                      className="tabular"
+                      style={{
+                        textAlign: "right",
+                        fontWeight: 700,
+                        color: tx.direction === "INCOMING" ? "var(--color-success)" : tx.direction === "OUTGOING" ? "var(--text-primary)" : "var(--text-muted)",
+                      }}
+                    >
+                      {tx.direction === "INCOMING" ? "+" : tx.direction === "OUTGOING" ? "-" : ""}
+                      {tx.amount_formatted}
+                    </td>
+                    <td style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                      {new Date(tx.created_at).toLocaleString()}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </AppLayout>
+  );
+};

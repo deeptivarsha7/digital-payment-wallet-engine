@@ -1,0 +1,177 @@
+"""Idempotent demo data seeder for Nexora Wallet."""
+import asyncio
+import secrets
+
+from sqlalchemy import select
+
+from nexora.core.database import dispose_database, get_session_factory
+from nexora.core.enums import (
+    EntryType,
+    LedgerAccountType,
+    PaymentMethodType,
+    TransactionStatus,
+    TransactionType,
+    UserRole,
+)
+from nexora.core.security import hash_password
+from nexora.modules.auth.models import UserCredential
+from nexora.modules.funding.models import PaymentMethod
+from nexora.modules.ledger.service import (
+    LedgerLeg,
+    ensure_system_accounts,
+    get_wallet_accounts,
+    post_double_entry_transaction,
+)
+from nexora.modules.merchant.models import Merchant
+from nexora.modules.user.models import User
+from nexora.modules.wallet.service import create_wallet_for_user, get_default_wallet_for_user
+
+
+async def seed_demo_data() -> None:
+    factory = get_session_factory()
+    async with factory() as db:
+        existing_admin = (
+            await db.execute(select(User).where(User.email == "admin@nexora.dev"))
+        ).scalar_one_or_none()
+        if existing_admin is not None:
+            return
+
+        users_spec = [
+            ("admin@nexora.dev", "+919000000001", "Nexora Operations Admin", UserRole.SUPER_ADMIN.value, "Admin@123456"),
+            ("aarav@nexora.dev", "+919876543210", "Aarav Sharma (User A)", UserRole.CUSTOMER.value, "Demo@123456"),
+            ("diya@nexora.dev", "+919876543211", "Diya Patel (User B)", UserRole.CUSTOMER.value, "Demo@123456"),
+            ("merchant@nexora.dev", "+919876543212", "Merchant X Owner", UserRole.MERCHANT.value, "Demo@123456"),
+        ]
+
+        created: dict[str, User] = {}
+        for email, phone, name, role, pwd in users_spec:
+            u = User(
+                email=email,
+                phone=phone,
+                full_name=name,
+                role=role,
+                status="ACTIVE",
+                email_verified=True,
+                phone_verified=True,
+            )
+            db.add(u)
+            await db.flush()
+            db.add(UserCredential(user_id=u.id, password_hash=hash_password(pwd), mfa_enabled=False))
+            await create_wallet_for_user(db, user_id=u.id, currency="INR", label="Primary", is_default=True)
+            created[email] = u
+
+        # Linked simulated bank account & debit card for User A and User B
+        db.add(
+            PaymentMethod(
+                user_id=created["aarav@nexora.dev"].id,
+                method_type=PaymentMethodType.BANK_ACCOUNT.value,
+                label="HDFC Bank Savings",
+                masked_identifier="HDFC •••• 4821",
+                provider_token=f"tok_sim_{secrets.token_hex(8)}",
+            )
+        )
+        db.add(
+            PaymentMethod(
+                user_id=created["aarav@nexora.dev"].id,
+                method_type=PaymentMethodType.DEBIT_CARD.value,
+                label="Visa Debit Card",
+                masked_identifier="VISA •••• 9012",
+                provider_token=f"tok_sim_{secrets.token_hex(8)}",
+            )
+        )
+        db.add(
+            PaymentMethod(
+                user_id=created["diya@nexora.dev"].id,
+                method_type=PaymentMethodType.BANK_ACCOUNT.value,
+                label="ICICI Bank Current",
+                masked_identifier="ICICI •••• 7731",
+                provider_token=f"tok_sim_{secrets.token_hex(8)}",
+            )
+        )
+
+        # Register Merchant X ("Nexora Commerce Store")
+        merch_owner = created["merchant@nexora.dev"]
+        merch_wallet = await get_default_wallet_for_user(db, user_id=merch_owner.id, currency="INR")
+        db.add(
+            Merchant(
+                owner_user_id=merch_owner.id,
+                wallet_id=merch_wallet.id,
+                merchant_code="MRC-NEXORA01",
+                business_name="Merchant X — Nexora Electronics",
+                category="MERCHANT_RETAIL",
+                status="ACTIVE",
+            )
+        )
+
+        # Initial starting balances matching Blueprint Section 29 Scenario:
+        # User A: ₹10,000 (1,000,000 paise), User B: ₹3,000 (300,000 paise), Merchant X: ₹0
+        w_a = await get_default_wallet_for_user(db, user_id=created["aarav@nexora.dev"].id, currency="INR")
+        w_a_avail, _ = await get_wallet_accounts(db, w_a.id)
+        sys_a = await ensure_system_accounts(db, "INR", shard_key=w_a.id)
+        await post_double_entry_transaction(
+            db,
+            tx_type=TransactionType.FUNDING,
+            status=TransactionStatus.SUCCEEDED,
+            currency="INR",
+            amount_minor=1_000_000,
+            legs=[
+                LedgerLeg(
+                    account_id=sys_a[LedgerAccountType.SYSTEM_EXTERNAL_FUNDING].id,
+                    entry_type=EntryType.DEBIT,
+                    amount_minor=1_000_000,
+                    description="Demo seed funding",
+                ),
+                LedgerLeg(
+                    account_id=w_a_avail.id,
+                    entry_type=EntryType.CREDIT,
+                    amount_minor=1_000_000,
+                    description="Initial balance ₹10,000",
+                ),
+            ],
+            initiator_user_id=created["aarav@nexora.dev"].id,
+            destination_wallet_id=w_a.id,
+            category="FUNDING",
+            description="Initial verified opening balance",
+        )
+
+        w_b = await get_default_wallet_for_user(db, user_id=created["diya@nexora.dev"].id, currency="INR")
+        w_b_avail, _ = await get_wallet_accounts(db, w_b.id)
+        sys_b = await ensure_system_accounts(db, "INR", shard_key=w_b.id)
+        await post_double_entry_transaction(
+            db,
+            tx_type=TransactionType.FUNDING,
+            status=TransactionStatus.SUCCEEDED,
+            currency="INR",
+            amount_minor=300_000,
+            legs=[
+                LedgerLeg(
+                    account_id=sys_b[LedgerAccountType.SYSTEM_EXTERNAL_FUNDING].id,
+                    entry_type=EntryType.DEBIT,
+                    amount_minor=300_000,
+                    description="Demo seed funding",
+                ),
+                LedgerLeg(
+                    account_id=w_b_avail.id,
+                    entry_type=EntryType.CREDIT,
+                    amount_minor=300_000,
+                    description="Initial balance ₹3,000",
+                ),
+            ],
+            initiator_user_id=created["diya@nexora.dev"].id,
+            destination_wallet_id=w_b.id,
+            category="FUNDING",
+            description="Initial verified opening balance",
+        )
+
+        await db.commit()
+
+
+if __name__ == "__main__":
+    async def _main() -> None:
+        try:
+            await seed_demo_data()
+            print("Seed completed successfully.")
+        finally:
+            await dispose_database()
+
+    asyncio.run(_main())

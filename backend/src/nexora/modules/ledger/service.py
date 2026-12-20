@@ -1,0 +1,512 @@
+import secrets
+import uuid
+import zlib
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import case, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from nexora.core.enums import (
+    ACCOUNT_TYPE_DEFAULTS,
+    ALLOWED_TX_TRANSITIONS,
+    EntryType,
+    LedgerAccountType,
+    NormalBalance,
+    OutboxStatus,
+    TransactionStatus,
+    TransactionType,
+)
+from nexora.core.exceptions import (
+    InsufficientFundsError,
+    LedgerInvariantError,
+    NotFoundError,
+    StateTransitionError,
+)
+from nexora.core.metrics import TRANSACTIONS_TOTAL
+from nexora.core.money import validate_currency, validate_positive_minor
+from nexora.modules.account.models import LedgerAccount, WalletBalance
+from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
+from nexora.modules.outbox.models import OutboxEvent
+from nexora.modules.transaction.models import TransactionStateHistory
+
+SYSTEM_ACCOUNT_TYPES: tuple[LedgerAccountType, ...] = (
+    LedgerAccountType.SYSTEM_EXTERNAL_FUNDING,
+    LedgerAccountType.SYSTEM_EXTERNAL_WITHDRAWAL,
+    LedgerAccountType.SYSTEM_FEE_REVENUE,
+    LedgerAccountType.SYSTEM_SETTLEMENT_CLEARING,
+    LedgerAccountType.SYSTEM_ADJUSTMENT,
+)
+
+
+def generate_reference(prefix: str = "TXN") -> str:
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    rand = secrets.token_hex(4).upper()
+    return f"{prefix}-{stamp}-{rand}"
+
+
+@dataclass(frozen=True)
+class LedgerLeg:
+    account_id: uuid.UUID
+    entry_type: EntryType
+    amount_minor: int
+    description: str | None = None
+
+
+@dataclass(frozen=True)
+class OutboxEventSpec:
+    aggregate_type: str
+    event_type: str
+    topic: str
+    payload: dict[str, Any]
+    partition_key: str | None = None
+
+
+SHARDED_CLEARING_TYPES: frozenset[LedgerAccountType] = frozenset(
+    {
+        LedgerAccountType.SYSTEM_EXTERNAL_FUNDING,
+        LedgerAccountType.SYSTEM_EXTERNAL_WITHDRAWAL,
+        LedgerAccountType.SYSTEM_SETTLEMENT_CLEARING,
+    }
+)
+CLEARING_SHARD_COUNT = 8
+
+
+async def ensure_system_accounts(
+    session: AsyncSession,
+    currency: str,
+    *,
+    shard_key: uuid.UUID | str | None = None,
+) -> dict[LedgerAccountType, LedgerAccount]:
+    """
+    Ensure system contra/clearing ledger accounts exist for the given currency.
+    Clearing accounts are deterministically sharded across 8 buckets (S0..S7) by wallet/entity
+    so concurrent deposits/withdrawals do not serialize on a single hot-wallet lock.
+    """
+    spec = validate_currency(currency)
+    curr = spec.code
+    shard_idx = zlib.crc32(str(shard_key).encode("utf-8")) % CLEARING_SHARD_COUNT if shard_key is not None else 0
+    result: dict[LedgerAccountType, LedgerAccount] = {}
+
+    for acct_type in SYSTEM_ACCOUNT_TYPES:
+        code = (
+            f"{acct_type.value}:{curr}:S{shard_idx}"
+            if acct_type in SHARDED_CLEARING_TYPES
+            else f"{acct_type.value}:{curr}"
+        )
+        cat, norm = ACCOUNT_TYPE_DEFAULTS[acct_type]
+        res = await session.execute(select(LedgerAccount).where(LedgerAccount.account_code == code))
+        acct = res.scalar_one_or_none()
+        if acct is None:
+            new_id = uuid.uuid4()
+            stmt = (
+                pg_insert(LedgerAccount)
+                .values(
+                    id=new_id,
+                    account_code=code,
+                    wallet_id=None,
+                    account_type=acct_type.value,
+                    accounting_category=cat.value,
+                    normal_balance=norm.value,
+                    currency=curr,
+                    is_system=True,
+                    allow_negative=True,
+                )
+                .on_conflict_do_nothing(index_elements=["account_code"])
+            )
+            await session.execute(stmt)
+            res = await session.execute(select(LedgerAccount).where(LedgerAccount.account_code == code))
+            acct = res.scalar_one()
+
+            bal_stmt = (
+                pg_insert(WalletBalance)
+                .values(
+                    account_id=acct.id,
+                    wallet_id=None,
+                    currency=curr,
+                    balance_minor=0,
+                    version=1,
+                )
+                .on_conflict_do_nothing(index_elements=["account_id"])
+            )
+            await session.execute(bal_stmt)
+        result[acct_type] = acct
+
+    await session.flush()
+    return result
+
+
+async def get_wallet_accounts(
+    session: AsyncSession, wallet_id: uuid.UUID
+) -> tuple[LedgerAccount, LedgerAccount]:
+    """Return (WALLET_AVAILABLE, WALLET_HELD) ledger accounts for a wallet."""
+    res = await session.execute(
+        select(LedgerAccount).where(LedgerAccount.wallet_id == wallet_id)
+    )
+    accounts = {a.account_type: a for a in res.scalars().all()}
+    avail = accounts.get(LedgerAccountType.WALLET_AVAILABLE.value)
+    held = accounts.get(LedgerAccountType.WALLET_HELD.value)
+    if avail is None or held is None:
+        raise NotFoundError("WALLET_ACCOUNTS_MISSING", f"Ledger accounts missing for wallet {wallet_id}.")
+    return avail, held
+
+
+def append_outbox_event(
+    session: AsyncSession,
+    *,
+    aggregate_type: str,
+    aggregate_id: str,
+    event_type: str,
+    topic: str,
+    payload: dict[str, Any],
+    partition_key: str | None = None,
+) -> OutboxEvent:
+    """Insert an outbox event within the caller's ACID transaction."""
+    ev = OutboxEvent(
+        aggregate_type=aggregate_type,
+        aggregate_id=aggregate_id,
+        event_type=event_type,
+        topic=topic,
+        partition_key=partition_key or aggregate_id,
+        payload=payload,
+        status=OutboxStatus.PENDING.value,
+        retry_count=0,
+    )
+    session.add(ev)
+    return ev
+
+
+async def create_pending_transaction(
+    session: AsyncSession,
+    *,
+    tx_type: TransactionType,
+    status: TransactionStatus,
+    currency: str,
+    amount_minor: int,
+    initiator_user_id: uuid.UUID | None,
+    source_wallet_id: uuid.UUID | None = None,
+    destination_wallet_id: uuid.UUID | None = None,
+    related_transaction_id: uuid.UUID | None = None,
+    external_reference: str | None = None,
+    category: str = "OTHER",
+    description: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    actor_id: uuid.UUID | None = None,
+    reason: str = "Transaction initiated",
+    reference: str | None = None,
+) -> LedgerTransaction:
+    """Create a non-posted transaction header (e.g. PENDING funding before webhook confirmation)."""
+    spec = validate_currency(currency)
+    validate_positive_minor(amount_minor)
+    now = datetime.now(UTC)
+    tx = LedgerTransaction(
+        reference=reference or generate_reference(tx_type.value[:3]),
+        tx_type=tx_type.value,
+        status=status.value,
+        currency=spec.code,
+        amount_minor=amount_minor,
+        fee_minor=0,
+        refunded_amount_minor=0,
+        initiator_user_id=initiator_user_id,
+        source_wallet_id=source_wallet_id,
+        destination_wallet_id=destination_wallet_id,
+        related_transaction_id=related_transaction_id,
+        external_reference=external_reference,
+        category=category,
+        description=description,
+        metadata_json=metadata or {},
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(tx)
+    await session.flush()
+
+    history = TransactionStateHistory(
+        transaction_id=tx.id,
+        from_status=None,
+        to_status=status.value,
+        reason=reason,
+        actor_id=actor_id or initiator_user_id,
+        metadata_json={},
+        created_at=now,
+    )
+    session.add(history)
+    await session.flush()
+    TRANSACTIONS_TOTAL.labels(tx_type=tx.tx_type, status=tx.status, currency=tx.currency).inc()
+    return tx
+
+
+async def transition_transaction_status(
+    session: AsyncSession,
+    *,
+    transaction: LedgerTransaction,
+    to_status: TransactionStatus,
+    reason: str,
+    actor_id: uuid.UUID | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> LedgerTransaction:
+    """Validate and apply an explicit state machine transition with history audit."""
+    current = TransactionStatus(transaction.status)
+    if current == to_status:
+        return transaction
+    allowed = ALLOWED_TX_TRANSITIONS.get(current, frozenset())
+    if to_status not in allowed:
+        raise StateTransitionError(current.value, to_status.value)
+
+    now = datetime.now(UTC)
+    transaction.status = to_status.value
+    transaction.updated_at = now
+    if to_status == TransactionStatus.SUCCEEDED and transaction.completed_at is None:
+        transaction.completed_at = now
+
+    session.add(
+        TransactionStateHistory(
+            transaction_id=transaction.id,
+            from_status=current.value,
+            to_status=to_status.value,
+            reason=reason,
+            actor_id=actor_id,
+            metadata_json=metadata or {},
+            created_at=now,
+        )
+    )
+    await session.flush()
+    TRANSACTIONS_TOTAL.labels(
+        tx_type=transaction.tx_type, status=transaction.status, currency=transaction.currency
+    ).inc()
+    return transaction
+
+
+async def post_double_entry_transaction(
+    session: AsyncSession,
+    *,
+    tx_type: TransactionType,
+    status: TransactionStatus,
+    currency: str,
+    amount_minor: int,
+    legs: list[LedgerLeg],
+    initiator_user_id: uuid.UUID | None,
+    source_wallet_id: uuid.UUID | None = None,
+    destination_wallet_id: uuid.UUID | None = None,
+    related_transaction_id: uuid.UUID | None = None,
+    external_reference: str | None = None,
+    fee_minor: int = 0,
+    category: str = "OTHER",
+    description: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    actor_id: uuid.UUID | None = None,
+    existing_transaction: LedgerTransaction | None = None,
+    transition_reason: str = "Ledger posted",
+    outbox_spec: OutboxEventSpec | None = None,
+) -> LedgerTransaction:
+    """
+    Atomically lock participating accounts in deterministic order, verify funds,
+    record immutable balanced double-entry ledger rows, update balance projections,
+    and optionally append a transactional outbox event.
+    """
+    spec = validate_currency(currency)
+    validate_positive_minor(amount_minor)
+
+    if len(legs) < 2:
+        raise LedgerInvariantError("A double-entry transaction requires at least 2 ledger legs.")
+
+    total_debit = 0
+    total_credit = 0
+    for leg in legs:
+        validate_positive_minor(leg.amount_minor)
+        if leg.entry_type == EntryType.DEBIT:
+            total_debit += leg.amount_minor
+        else:
+            total_credit += leg.amount_minor
+
+    if total_debit != total_credit:
+        raise LedgerInvariantError(
+            "Ledger debits must equal ledger credits.",
+            details={"total_debit": total_debit, "total_credit": total_credit},
+        )
+
+    # Deterministic sorted lock ordering across all accounts prevents AB-BA deadlocks
+    sorted_account_ids = sorted({leg.account_id for leg in legs}, key=lambda x: str(x))
+
+    locked_rows_res = await session.execute(
+        select(WalletBalance, LedgerAccount)
+        .join(LedgerAccount, LedgerAccount.id == WalletBalance.account_id)
+        .where(WalletBalance.account_id.in_(sorted_account_ids))
+        .order_by(WalletBalance.account_id.asc())
+        .with_for_update()
+    )
+    locked_map: dict[uuid.UUID, tuple[WalletBalance, LedgerAccount]] = {
+        bal.account_id: (bal, acct) for bal, acct in locked_rows_res.all()
+    }
+
+    if len(locked_map) != len(sorted_account_ids):
+        missing = [str(aid) for aid in sorted_account_ids if aid not in locked_map]
+        raise LedgerInvariantError("Missing ledger accounts for posting.", details={"missing": missing})
+
+    for acct_id in sorted_account_ids:
+        _, acct = locked_map[acct_id]
+        if acct.currency != spec.code:
+            raise LedgerInvariantError(
+                f"Currency mismatch on account {acct.account_code}: expected {spec.code}, got {acct.currency}"
+            )
+
+    # Calculate per-leg balance progression respecting each account's normal balance (DEBIT vs CREDIT)
+    running_balance: dict[uuid.UUID, int] = {
+        aid: locked_map[aid][0].balance_minor for aid in sorted_account_ids
+    }
+    leg_after_balances: list[int] = []
+    for leg in legs:
+        cur = running_balance[leg.account_id]
+        _, leg_acct = locked_map[leg.account_id]
+        if leg_acct.normal_balance == NormalBalance.DEBIT.value:
+            delta = leg.amount_minor if leg.entry_type == EntryType.DEBIT else -leg.amount_minor
+        else:
+            delta = leg.amount_minor if leg.entry_type == EntryType.CREDIT else -leg.amount_minor
+        nxt = cur + delta
+        running_balance[leg.account_id] = nxt
+        leg_after_balances.append(nxt)
+
+    for aid, final_bal in running_balance.items():
+        bal_row, acct = locked_map[aid]
+        if not acct.allow_negative and final_bal < 0:
+            raise InsufficientFundsError(
+                available_minor=bal_row.balance_minor,
+                requested_minor=bal_row.balance_minor - final_bal,
+                currency=spec.code,
+            )
+
+    now = datetime.now(UTC)
+    if existing_transaction is not None:
+        tx = existing_transaction
+        if TransactionStatus(tx.status) != status:
+            await transition_transaction_status(
+                session,
+                transaction=tx,
+                to_status=status,
+                reason=transition_reason,
+                actor_id=actor_id,
+            )
+    else:
+        tx = LedgerTransaction(
+            reference=generate_reference(tx_type.value[:3]),
+            tx_type=tx_type.value,
+            status=status.value,
+            currency=spec.code,
+            amount_minor=amount_minor,
+            fee_minor=fee_minor,
+            refunded_amount_minor=0,
+            initiator_user_id=initiator_user_id,
+            source_wallet_id=source_wallet_id,
+            destination_wallet_id=destination_wallet_id,
+            related_transaction_id=related_transaction_id,
+            external_reference=external_reference,
+            category=category,
+            description=description,
+            metadata_json=metadata or {},
+            created_at=now,
+            updated_at=now,
+            completed_at=now if status == TransactionStatus.SUCCEEDED else None,
+        )
+        session.add(tx)
+        await session.flush()
+        session.add(
+            TransactionStateHistory(
+                transaction_id=tx.id,
+                from_status=None,
+                to_status=status.value,
+                reason=transition_reason,
+                actor_id=actor_id or initiator_user_id,
+                metadata_json={},
+                created_at=now,
+            )
+        )
+        TRANSACTIONS_TOTAL.labels(tx_type=tx.tx_type, status=tx.status, currency=tx.currency).inc()
+
+    for leg, after_bal in zip(legs, leg_after_balances, strict=True):
+        session.add(
+            LedgerEntry(
+                transaction_id=tx.id,
+                account_id=leg.account_id,
+                entry_type=leg.entry_type.value,
+                amount_minor=leg.amount_minor,
+                currency=spec.code,
+                balance_after_minor=after_bal,
+                description=leg.description or description,
+                created_at=now,
+            )
+        )
+
+    for aid, final_bal in running_balance.items():
+        bal_row, _ = locked_map[aid]
+        bal_row.balance_minor = final_bal
+        bal_row.version += 1
+        bal_row.updated_at = now
+
+    if outbox_spec is not None:
+        payload = {
+            **outbox_spec.payload,
+            "transaction_id": str(tx.id),
+            "reference": tx.reference,
+            "tx_type": tx.tx_type,
+            "status": tx.status,
+            "currency": tx.currency,
+            "amount_minor": tx.amount_minor,
+            "occurred_at": now.isoformat(),
+        }
+        append_outbox_event(
+            session,
+            aggregate_type=outbox_spec.aggregate_type,
+            aggregate_id=str(tx.id),
+            event_type=outbox_spec.event_type,
+            topic=outbox_spec.topic,
+            partition_key=outbox_spec.partition_key or str(tx.id),
+            payload=payload,
+        )
+
+    await session.flush()
+    return tx
+
+
+async def verify_account_ledger_integrity(
+    session: AsyncSession, account_id: uuid.UUID
+) -> dict[str, Any]:
+    """Recompute account balance from immutable ledger entries using its normal balance rule and compare with projection."""
+    bal = await session.get(WalletBalance, account_id)
+    acct = await session.get(LedgerAccount, account_id)
+    if bal is None or acct is None:
+        raise NotFoundError("LEDGER_ACCOUNT_NOT_FOUND", f"Account {account_id} not found.")
+
+    positive_entry_type = (
+        EntryType.DEBIT.value
+        if acct.normal_balance == NormalBalance.DEBIT.value
+        else EntryType.CREDIT.value
+    )
+    res = await session.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (LedgerEntry.entry_type == positive_entry_type, LedgerEntry.amount_minor),
+                        else_=-LedgerEntry.amount_minor,
+                    )
+                ),
+                0,
+            ),
+            func.count(LedgerEntry.id),
+        ).where(LedgerEntry.account_id == account_id)
+    )
+    computed_balance, entry_count = res.one()
+    computed_int = int(computed_balance)
+    return {
+        "account_id": str(account_id),
+        "account_code": acct.account_code,
+        "accounting_category": acct.accounting_category,
+        "normal_balance": acct.normal_balance,
+        "currency": bal.currency,
+        "projected_balance_minor": bal.balance_minor,
+        "ledger_computed_balance_minor": computed_int,
+        "entry_count": int(entry_count),
+        "is_consistent": bal.balance_minor == computed_int,
+    }

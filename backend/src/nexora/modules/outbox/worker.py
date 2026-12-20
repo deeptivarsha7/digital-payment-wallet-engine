@@ -1,0 +1,367 @@
+import asyncio
+import json
+import logging
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from nexora.core.config import get_settings
+from nexora.core.database import get_session_factory
+from nexora.core.enums import OutboxStatus
+from nexora.core.metrics import OUTBOX_PENDING_EVENTS, OUTBOX_POISON_EVENTS
+from nexora.modules.notification.models import Notification
+from nexora.modules.notification.router import ws_hub
+from nexora.modules.outbox.models import OutboxEvent, ProcessedEvent
+
+logger = logging.getLogger("nexora.outbox")
+
+
+class OutboxDispatcher:
+    """Publishes committed outbox events to Kafka (if enabled) or local consumer bus."""
+
+    def __init__(self) -> None:
+        self._kafka_producer: Any = None
+        self.simulate_kafka_outage: bool = False
+
+    async def start(self) -> None:
+        settings = get_settings()
+        if not settings.kafka_enabled:
+            return
+        try:
+            from aiokafka import AIOKafkaProducer
+
+            producer = AIOKafkaProducer(
+                bootstrap_servers=settings.kafka_bootstrap_servers,
+                acks="all",
+                request_timeout_ms=3000,
+            )
+            await producer.start()
+            self._kafka_producer = producer
+            logger.info("Connected to Apache Kafka producer")
+        except Exception as exc:
+            logger.warning("Kafka unavailable on startup; outbox will retain events or use fallback: %s", exc)
+            self._kafka_producer = None
+
+    async def stop(self) -> None:
+        if self._kafka_producer is not None:
+            await self._kafka_producer.stop()
+            self._kafka_producer = None
+
+    async def _deliver_to_broker(self, event: OutboxEvent) -> str:
+        settings = get_settings()
+        if self.simulate_kafka_outage:
+            raise ConnectionError("Simulated Kafka broker outage active")
+
+        if settings.kafka_enabled:
+            if self._kafka_producer is None:
+                await self.start()
+            if self._kafka_producer is None:
+                raise ConnectionError("Kafka broker unreachable")
+            value = json.dumps(
+                {
+                    "event_id": str(event.id),
+                    "event_type": event.event_type,
+                    "aggregate_type": event.aggregate_type,
+                    "aggregate_id": event.aggregate_id,
+                    "payload": event.payload,
+                },
+                default=str,
+            ).encode("utf-8")
+            await self._kafka_producer.send_and_wait(
+                event.topic,
+                value=value,
+                key=event.partition_key.encode("utf-8"),
+            )
+            return "KAFKA"
+
+        return "LOCAL_EVENT_BUS"
+
+
+outbox_dispatcher = OutboxDispatcher()
+
+
+async def handle_event_idempotently(
+    session: AsyncSession,
+    *,
+    event_id: uuid.UUID,
+    event_type: str,
+    payload: dict[str, Any],
+    consumer_group: str = "notification_consumer",
+) -> bool:
+    """
+    Idempotent consumer handler: deduplicates via PostgreSQL UNIQUE(event_id, consumer_group)
+    before creating user notifications or side-effects. Returns True if newly processed.
+    """
+    ins = (
+        pg_insert(ProcessedEvent)
+        .values(
+            id=uuid.uuid4(),
+            event_id=event_id,
+            consumer_group=consumer_group,
+            processed_at=datetime.now(UTC),
+        )
+        .on_conflict_do_nothing(index_elements=["event_id", "consumer_group"])
+        .returning(ProcessedEvent.id)
+    )
+    inserted = (await session.execute(ins)).scalar_one_or_none()
+    if inserted is None:
+        return False
+
+    notifications_to_emit: list[tuple[str, str, str, str, str]] = []
+    amt = payload.get("amount_formatted", "")
+    ref = payload.get("reference", "")
+
+    if event_type == "TRANSFER_COMPLETED":
+        if payload.get("sender_user_id"):
+            notifications_to_emit.append(
+                (
+                    payload["sender_user_id"],
+                    "Transfer Sent",
+                    f"Sent {amt} to {payload.get('recipient_name', 'recipient')} ({ref}).",
+                    "TRANSACTION",
+                    "INFO",
+                )
+            )
+        if payload.get("recipient_user_id"):
+            notifications_to_emit.append(
+                (
+                    payload["recipient_user_id"],
+                    "Money Received",
+                    f"Received {amt} from {payload.get('sender_name', 'sender')} ({ref}).",
+                    "TRANSACTION",
+                    "SUCCESS",
+                )
+            )
+    elif event_type == "FUNDING_COMPLETED" and payload.get("user_id"):
+        notifications_to_emit.append(
+            (
+                payload["user_id"],
+                "Wallet Funded",
+                f"Added {amt} to your wallet ({ref}).",
+                "FUNDING",
+                "SUCCESS",
+            )
+        )
+    elif event_type == "WITHDRAWAL_COMPLETED" and payload.get("user_id"):
+        notifications_to_emit.append(
+            (
+                payload["user_id"],
+                "Withdrawal Settled",
+                f"Bank withdrawal of {amt} completed ({ref}).",
+                "WITHDRAWAL",
+                "SUCCESS",
+            )
+        )
+    elif event_type == "WITHDRAWAL_FAILED" and payload.get("user_id"):
+        notifications_to_emit.append(
+            (
+                payload["user_id"],
+                "Withdrawal Failed — Funds Restored",
+                f"Withdrawal of {amt} failed ({payload.get('reason', '')}). Held balance was released.",
+                "WITHDRAWAL",
+                "WARNING",
+            )
+        )
+    elif event_type == "MERCHANT_PAYMENT_COMPLETED":
+        if payload.get("payer_user_id"):
+            notifications_to_emit.append(
+                (
+                    payload["payer_user_id"],
+                    "Merchant Payment Completed",
+                    f"Paid {amt} to {payload.get('merchant_name', 'merchant')} ({ref}).",
+                    "MERCHANT",
+                    "INFO",
+                )
+            )
+        if payload.get("merchant_owner_user_id"):
+            notifications_to_emit.append(
+                (
+                    payload["merchant_owner_user_id"],
+                    "Merchant Payment Received",
+                    f"Received {amt} payment ({ref}).",
+                    "MERCHANT",
+                    "SUCCESS",
+                )
+            )
+    elif event_type == "REFUND_COMPLETED":
+        if payload.get("payer_user_id"):
+            notifications_to_emit.append(
+                (
+                    payload["payer_user_id"],
+                    "Refund Credited",
+                    f"Refund of {amt} credited to your wallet ({payload.get('refund_reference', ref)}).",
+                    "REFUND",
+                    "SUCCESS",
+                )
+            )
+    elif event_type == "PAYMENT_REQUEST_CREATED" and payload.get("payer_user_id"):
+        notifications_to_emit.append(
+            (
+                payload["payer_user_id"],
+                "Payment Request Received",
+                f"{payload.get('requester_name', 'User')} requested {amt}.",
+                "PAYMENT_REQUEST",
+                "INFO",
+            )
+        )
+    elif event_type == "DISPUTE_RAISED" and payload.get("user_id"):
+        notifications_to_emit.append(
+            (
+                payload["user_id"],
+                "Dispute Submitted",
+                f"Dispute {ref} opened for review ({payload.get('reason_code', '')}).",
+                "DISPUTE",
+                "WARNING",
+            )
+        )
+
+    for uid_str, title, message, category, severity in notifications_to_emit:
+        notif = Notification(
+            user_id=uuid.UUID(uid_str),
+            event_id=event_id,
+            title=title,
+            message=message,
+            category=category,
+            severity=severity,
+            metadata_json=payload,
+        )
+        session.add(notif)
+        await session.flush()
+        asyncio.create_task(
+            ws_hub.push_to_user(
+                uid_str,
+                {
+                    "type": "NOTIFICATION",
+                    "id": str(notif.id),
+                    "title": title,
+                    "message": message,
+                    "category": category,
+                    "severity": severity,
+                    "created_at": notif.created_at.isoformat(),
+                },
+            )
+        )
+    return True
+
+
+async def flush_outbox_batch(limit: int = 50) -> dict[str, int]:
+    """Claim and publish pending/retrying outbox events with retry backoff and poison DLQ."""
+    settings = get_settings()
+    factory = get_session_factory()
+    now = datetime.now(UTC)
+    published_count = 0
+    failed_count = 0
+    poison_count = 0
+
+    async with factory() as session:
+        res = await session.execute(
+            select(OutboxEvent)
+            .where(
+                OutboxEvent.status.in_([OutboxStatus.PENDING.value, OutboxStatus.RETRYING.value]),
+                OutboxEvent.next_retry_at <= now,
+            )
+            .order_by(OutboxEvent.created_at.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        events = res.scalars().all()
+
+        for ev in events:
+            try:
+                channel = await outbox_dispatcher._deliver_to_broker(ev)
+                if channel == "LOCAL_EVENT_BUS":
+                    await handle_event_idempotently(
+                        session,
+                        event_id=ev.id,
+                        event_type=ev.event_type,
+                        payload=ev.payload,
+                    )
+                ev.status = OutboxStatus.PUBLISHED.value
+                ev.delivery_channel = channel
+                ev.published_at = datetime.now(UTC)
+                ev.last_error = None
+                published_count += 1
+            except Exception as exc:
+                ev.retry_count += 1
+                ev.last_error = str(exc)[:480]
+                if ev.retry_count >= settings.outbox_max_retries:
+                    ev.status = OutboxStatus.POISON.value
+                    poison_count += 1
+                else:
+                    ev.status = OutboxStatus.RETRYING.value
+                    backoff_sec = min(60, 2**ev.retry_count)
+                    ev.next_retry_at = datetime.now(UTC) + timedelta(seconds=backoff_sec)
+                    failed_count += 1
+
+        pending_gauge = (
+            await session.execute(
+                select(func.count(OutboxEvent.id)).where(
+                    OutboxEvent.status.in_([OutboxStatus.PENDING.value, OutboxStatus.RETRYING.value])
+                )
+            )
+        ).scalar_one()
+        poison_gauge = (
+            await session.execute(
+                select(func.count(OutboxEvent.id)).where(OutboxEvent.status == OutboxStatus.POISON.value)
+            )
+        ).scalar_one()
+        OUTBOX_PENDING_EVENTS.set(int(pending_gauge))
+        OUTBOX_POISON_EVENTS.set(int(poison_gauge))
+        await session.commit()
+
+    return {
+        "published": published_count,
+        "retried": failed_count,
+        "poisoned": poison_count,
+    }
+
+
+KAFKA_EVENT_TOPICS = (
+    "nexora.events.transfers",
+    "nexora.events.funding",
+    "nexora.events.withdrawals",
+    "nexora.events.merchants",
+    "nexora.events.refunds",
+    "nexora.events.notifications",
+    "nexora.events.disputes",
+)
+
+
+async def run_kafka_consumer_loop() -> None:
+    """Consume events from Apache Kafka when KAFKA_ENABLED=true and process idempotently."""
+    settings = get_settings()
+    if not settings.kafka_enabled:
+        return
+    try:
+        from aiokafka import AIOKafkaConsumer
+    except ImportError:
+        return
+
+    consumer = AIOKafkaConsumer(
+        *KAFKA_EVENT_TOPICS,
+        bootstrap_servers=settings.kafka_bootstrap_servers,
+        group_id="nexora-notification-consumers",
+        auto_offset_reset="earliest",
+        enable_auto_commit=False,
+    )
+    await consumer.start()
+    factory = get_session_factory()
+    try:
+        async for msg in consumer:
+            data = json.loads(msg.value.decode("utf-8"))
+            event_id = uuid.UUID(str(data["event_id"]))
+            async with factory() as session:
+                await handle_event_idempotently(
+                    session,
+                    event_id=event_id,
+                    event_type=str(data["event_type"]),
+                    payload=data.get("payload", {}),
+                )
+                await session.commit()
+            await consumer.commit()
+    finally:
+        await consumer.stop()

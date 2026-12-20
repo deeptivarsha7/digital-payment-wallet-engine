@@ -1,0 +1,665 @@
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from nexora.core.config import get_settings
+from nexora.core.database import get_db
+from nexora.core.enums import UserRole, UserStatus
+from nexora.core.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    ConflictError,
+    ValidationError,
+)
+from nexora.core.rate_limit import rate_limiter
+from nexora.core.security import (
+    create_access_token,
+    generate_mfa_secret,
+    generate_numeric_otp,
+    generate_opaque_token,
+    get_totp_uri,
+    hash_password,
+    hash_token,
+    verify_password,
+    verify_totp_code,
+)
+from nexora.modules.audit.service import record_audit_log
+from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.auth.models import UserCredential, UserSession
+from nexora.modules.notification.models import Notification
+from nexora.modules.user.models import User
+from nexora.modules.wallet.service import create_wallet_for_user
+
+router = APIRouter(prefix="/auth", tags=["Authentication & Security"])
+
+
+class RegisterRequest(BaseModel):
+    email: EmailStr
+    phone: str = Field(min_length=8, max_length=24)
+    full_name: str = Field(min_length=2, max_length=150)
+    password: str = Field(min_length=8, max_length=128)
+    device_name: str = Field(default="Web Browser", max_length=120)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=8)
+    device_name: str = Field(default="Web Browser", max_length=120)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=10, max_length=256)
+
+
+class VerifyOtpRequest(BaseModel):
+    channel: str = Field(pattern="^(email|phone)$")
+    otp: str = Field(min_length=4, max_length=12)
+
+
+class PasswordResetRequest(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    email: EmailStr
+    reset_token: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class MfaVerifyRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=8)
+
+
+class StepUpRequest(BaseModel):
+    password: str | None = None
+    totp_code: str | None = None
+
+
+def _user_summary(user: User, mfa_enabled: bool = False) -> dict:
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "phone": user.phone,
+        "full_name": user.full_name,
+        "role": user.role,
+        "status": user.status,
+        "email_verified": user.email_verified,
+        "phone_verified": user.phone_verified,
+        "mfa_enabled": mfa_enabled,
+        "created_at": user.created_at.isoformat(),
+    }
+
+
+@router.post("/register", status_code=201)
+async def register(
+    body: RegisterRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    settings = get_settings()
+    ip_addr = request.client.host if request.client else "unknown"
+    await rate_limiter.check_and_increment(
+        f"auth:register:{ip_addr}", limit=settings.auth_rate_limit_per_minute
+    )
+
+    email_norm = body.email.strip().lower()
+    phone_norm = body.phone.strip()
+
+    existing = await db.execute(
+        select(User).where((User.email == email_norm) | (User.phone == phone_norm))
+    )
+    if existing.scalars().first() is not None:
+        raise ConflictError("USER_ALREADY_EXISTS", "An account with this email or phone already exists.")
+
+    now = datetime.now(UTC)
+    email_otp = generate_numeric_otp(6)
+    phone_otp = generate_numeric_otp(6)
+
+    user = User(
+        email=email_norm,
+        phone=phone_norm,
+        full_name=body.full_name.strip(),
+        role=UserRole.CUSTOMER.value,
+        status=UserStatus.ACTIVE.value,
+        email_verified=False,
+        phone_verified=False,
+    )
+    db.add(user)
+    await db.flush()
+
+    cred = UserCredential(
+        user_id=user.id,
+        password_hash=hash_password(body.password),
+        mfa_enabled=False,
+        email_otp_hash=hash_token(email_otp),
+        email_otp_expires_at=now + timedelta(minutes=15),
+        phone_otp_hash=hash_token(phone_otp),
+        phone_otp_expires_at=now + timedelta(minutes=15),
+    )
+    db.add(cred)
+
+    wallet = await create_wallet_for_user(
+        db,
+        user_id=user.id,
+        currency=body.currency.upper(),
+        label="Primary",
+        is_default=True,
+    )
+
+    raw_refresh = generate_opaque_token(32)
+    sess = UserSession(
+        user_id=user.id,
+        token_family_id=uuid.uuid4(),
+        refresh_token_hash=hash_token(raw_refresh),
+        device_name=body.device_name,
+        ip_address=ip_addr,
+        user_agent=request.headers.get("user-agent", "")[:300],
+        expires_at=now + timedelta(days=settings.refresh_token_expire_days),
+    )
+    db.add(sess)
+    await db.flush()
+
+    db.add(
+        Notification(
+            user_id=user.id,
+            title="Welcome to NexaPay",
+            message=f"Your default {wallet.currency} wallet ({wallet.wallet_reference}) is active.",
+            category="SECURITY",
+            severity="SUCCESS",
+        )
+    )
+    await record_audit_log(
+        db,
+        actor_user_id=user.id,
+        actor_role=user.role,
+        action="USER_REGISTERED",
+        target_type="USER",
+        target_id=str(user.id),
+        new_state={"email": user.email, "default_wallet_id": str(wallet.id)},
+        ip_address=ip_addr,
+    )
+    await db.commit()
+
+    access_token = create_access_token(
+        user_id=str(user.id),
+        role=user.role,
+        session_id=str(sess.id),
+        email=user.email,
+    )
+    resp = {
+        "user": _user_summary(user, mfa_enabled=False),
+        "default_wallet_id": str(wallet.id),
+        "default_wallet_reference": wallet.wallet_reference,
+        "access_token": access_token,
+        "refresh_token": raw_refresh,
+        "token_type": "bearer",
+        "expires_in": settings.access_token_expire_minutes * 60,
+    }
+    if settings.enable_dev_otp_echo:
+        resp["dev_verification_otps"] = {"email_otp": email_otp, "phone_otp": phone_otp}
+    return resp
+
+
+@router.post("/login")
+async def login(
+    body: LoginRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    settings = get_settings()
+    ip_addr = request.client.host if request.client else "unknown"
+    await rate_limiter.check_and_increment(
+        f"auth:login:{ip_addr}", limit=settings.auth_rate_limit_per_minute
+    )
+
+    email_norm = body.email.strip().lower()
+    res = await db.execute(select(User).where(User.email == email_norm))
+    user = res.scalar_one_or_none()
+    if user is None:
+        raise AuthenticationError("INVALID_CREDENTIALS", "Invalid email or password.")
+
+    now = datetime.now(UTC)
+    if user.status == UserStatus.SUSPENDED.value:
+        raise AuthorizationError("ACCOUNT_SUSPENDED", "Account is suspended.")
+    if user.locked_until is not None and user.locked_until > now:
+        raise AuthorizationError(
+            "ACCOUNT_LOCKED",
+            "Account temporarily locked due to repeated failed login attempts.",
+            details={"locked_until": user.locked_until.isoformat()},
+        )
+    if user.status == UserStatus.LOCKED.value and (user.locked_until is None or user.locked_until <= now):
+        user.status = UserStatus.ACTIVE.value
+        user.failed_login_attempts = 0
+        user.locked_until = None
+
+    cred = await db.get(UserCredential, user.id)
+    if cred is None or not verify_password(body.password, cred.password_hash):
+        user.failed_login_attempts += 1
+        if user.failed_login_attempts >= settings.max_login_attempts:
+            user.status = UserStatus.LOCKED.value
+            user.locked_until = now + timedelta(minutes=settings.lockout_minutes)
+            await record_audit_log(
+                db,
+                actor_user_id=user.id,
+                actor_role=user.role,
+                action="ACCOUNT_LOCKOUT_TRIGGERED",
+                target_type="USER",
+                target_id=str(user.id),
+                reason=f"Exceeded {settings.max_login_attempts} failed login attempts",
+                ip_address=ip_addr,
+            )
+            db.add(
+                Notification(
+                    user_id=user.id,
+                    title="Security Alert: Account Locked",
+                    message="Multiple failed login attempts locked your account temporarily.",
+                    category="SECURITY",
+                    severity="ALERT",
+                )
+            )
+        await db.commit()
+        raise AuthenticationError("INVALID_CREDENTIALS", "Invalid email or password.")
+
+    if cred.mfa_enabled:
+        if not body.totp_code:
+            raise AuthenticationError(
+                "MFA_REQUIRED",
+                "Two-factor authentication code is required.",
+                details={"mfa_required": True},
+            )
+        if not cred.mfa_secret or not verify_totp_code(cred.mfa_secret, body.totp_code):
+            raise AuthenticationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
+
+    user.failed_login_attempts = 0
+    user.locked_until = None
+
+    raw_refresh = generate_opaque_token(32)
+    sess = UserSession(
+        user_id=user.id,
+        token_family_id=uuid.uuid4(),
+        refresh_token_hash=hash_token(raw_refresh),
+        device_name=body.device_name,
+        ip_address=ip_addr,
+        user_agent=request.headers.get("user-agent", "")[:300],
+        expires_at=now + timedelta(days=settings.refresh_token_expire_days),
+        last_seen_at=now,
+    )
+    db.add(sess)
+    await db.flush()
+    await record_audit_log(
+        db,
+        actor_user_id=user.id,
+        actor_role=user.role,
+        action="USER_LOGGED_IN",
+        target_type="SESSION",
+        target_id=str(sess.id),
+        ip_address=ip_addr,
+    )
+    await db.commit()
+
+    access_token = create_access_token(
+        user_id=str(user.id),
+        role=user.role,
+        session_id=str(sess.id),
+        email=user.email,
+    )
+    return {
+        "user": _user_summary(user, mfa_enabled=cred.mfa_enabled),
+        "access_token": access_token,
+        "refresh_token": raw_refresh,
+        "token_type": "bearer",
+        "expires_in": settings.access_token_expire_minutes * 60,
+    }
+
+
+@router.post("/refresh")
+async def refresh_session(
+    body: RefreshRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    settings = get_settings()
+    token_hash = hash_token(body.refresh_token.strip())
+    res = await db.execute(select(UserSession).where(UserSession.refresh_token_hash == token_hash))
+    sess = res.scalar_one_or_none()
+    if sess is None:
+        raise AuthenticationError("INVALID_REFRESH_TOKEN", "Refresh token is invalid.")
+
+    now = datetime.now(UTC)
+    if sess.is_revoked:
+        # Refresh token reuse detected -> revoke entire token family immediately
+        await db.execute(
+            update(UserSession)
+            .where(UserSession.token_family_id == sess.token_family_id)
+            .values(is_revoked=True, revoked_reason="REFRESH_TOKEN_REUSE_DETECTED")
+        )
+        await record_audit_log(
+            db,
+            actor_user_id=sess.user_id,
+            actor_role=None,
+            action="SESSION_FAMILY_REVOKED_REUSE",
+            target_type="SESSION_FAMILY",
+            target_id=str(sess.token_family_id),
+            reason="Rotated refresh token was replayed",
+            ip_address=request.client.host if request.client else None,
+        )
+        await db.commit()
+        raise AuthenticationError("TOKEN_REUSE_DETECTED", "Session family revoked due to token reuse.")
+
+    if sess.expires_at <= now:
+        sess.is_revoked = True
+        sess.revoked_reason = "EXPIRED"
+        await db.commit()
+        raise AuthenticationError("REFRESH_TOKEN_EXPIRED", "Refresh token expired.")
+
+    user = await db.get(User, sess.user_id)
+    if user is None or user.status != UserStatus.ACTIVE.value:
+        raise AuthenticationError("ACCOUNT_UNAVAILABLE", "User account is not active.")
+
+    # Rotate refresh token atomically (revoke old row, create child row in same family)
+    sess.is_revoked = True
+    sess.revoked_reason = "ROTATED"
+
+    new_refresh = generate_opaque_token(32)
+    new_sess = UserSession(
+        user_id=user.id,
+        token_family_id=sess.token_family_id,
+        refresh_token_hash=hash_token(new_refresh),
+        device_name=sess.device_name,
+        ip_address=request.client.host if request.client else sess.ip_address,
+        user_agent=request.headers.get("user-agent", sess.user_agent or "")[:300],
+        expires_at=now + timedelta(days=settings.refresh_token_expire_days),
+        last_seen_at=now,
+    )
+    db.add(new_sess)
+    await db.commit()
+
+    access_token = create_access_token(
+        user_id=str(user.id),
+        role=user.role,
+        session_id=str(new_sess.id),
+        email=user.email,
+    )
+    return {
+        "access_token": access_token,
+        "refresh_token": new_refresh,
+        "token_type": "bearer",
+        "expires_in": settings.access_token_expire_minutes * 60,
+    }
+
+
+@router.post("/logout")
+async def logout(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    sess = await db.get(UserSession, auth.session.id)
+    if sess is not None:
+        sess.is_revoked = True
+        sess.revoked_reason = "USER_LOGOUT"
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action="USER_LOGGED_OUT",
+        target_type="SESSION",
+        target_id=str(auth.session.id),
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {"status": "logged_out"}
+
+
+@router.post("/verify-otp")
+async def verify_otp(
+    body: VerifyOtpRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    cred = await db.get(UserCredential, auth.user.id)
+    user = await db.get(User, auth.user.id)
+    assert cred is not None and user is not None
+    now = datetime.now(UTC)
+    submitted_hash = hash_token(body.otp.strip())
+
+    if body.channel == "email":
+        if not cred.email_otp_hash or not cred.email_otp_expires_at or cred.email_otp_expires_at < now:
+            raise ValidationError("OTP_EXPIRED", "Email OTP is missing or expired.")
+        if cred.email_otp_hash != submitted_hash:
+            raise ValidationError("INVALID_OTP", "Invalid email verification OTP.")
+        user.email_verified = True
+        cred.email_otp_hash = None
+        cred.email_otp_expires_at = None
+    else:
+        if not cred.phone_otp_hash or not cred.phone_otp_expires_at or cred.phone_otp_expires_at < now:
+            raise ValidationError("OTP_EXPIRED", "Phone OTP is missing or expired.")
+        if cred.phone_otp_hash != submitted_hash:
+            raise ValidationError("INVALID_OTP", "Invalid phone verification OTP.")
+        user.phone_verified = True
+        cred.phone_otp_hash = None
+        cred.phone_otp_expires_at = None
+
+    await db.commit()
+    return {"email_verified": user.email_verified, "phone_verified": user.phone_verified}
+
+
+@router.post("/resend-otp")
+async def resend_otp(
+    channel: str = "email",
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    if channel not in ("email", "phone"):
+        raise ValidationError("INVALID_CHANNEL", "Channel must be 'email' or 'phone'.")
+    settings = get_settings()
+    cred = await db.get(UserCredential, auth.user.id)
+    assert cred is not None
+    now = datetime.now(UTC)
+    otp = generate_numeric_otp(6)
+    if channel == "email":
+        cred.email_otp_hash = hash_token(otp)
+        cred.email_otp_expires_at = now + timedelta(minutes=15)
+    else:
+        cred.phone_otp_hash = hash_token(otp)
+        cred.phone_otp_expires_at = now + timedelta(minutes=15)
+    await db.commit()
+    resp: dict = {"status": "otp_sent", "channel": channel}
+    if settings.enable_dev_otp_echo:
+        resp["dev_otp"] = otp
+    return resp
+
+
+@router.post("/password-reset/request")
+async def request_password_reset(
+    body: PasswordResetRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    settings = get_settings()
+    res = await db.execute(select(User).where(User.email == body.email.strip().lower()))
+    user = res.scalar_one_or_none()
+    if user is None:
+        return {"status": "if_account_exists_reset_sent"}
+
+    cred = await db.get(UserCredential, user.id)
+    assert cred is not None
+    raw_token = generate_opaque_token(24)
+    cred.reset_token_hash = hash_token(raw_token)
+    cred.reset_token_expires_at = datetime.now(UTC) + timedelta(minutes=20)
+    await db.commit()
+
+    resp = {"status": "if_account_exists_reset_sent"}
+    if settings.enable_dev_otp_echo:
+        resp["dev_reset_token"] = raw_token
+    return resp
+
+
+@router.post("/password-reset/confirm")
+async def confirm_password_reset(
+    body: PasswordResetConfirmRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(select(User).where(User.email == body.email.strip().lower()))
+    user = res.scalar_one_or_none()
+    if user is None:
+        raise ValidationError("INVALID_RESET_TOKEN", "Reset token is invalid or expired.")
+    cred = await db.get(UserCredential, user.id)
+    now = datetime.now(UTC)
+    if (
+        cred is None
+        or not cred.reset_token_hash
+        or not cred.reset_token_expires_at
+        or cred.reset_token_expires_at < now
+        or cred.reset_token_hash != hash_token(body.reset_token.strip())
+    ):
+        raise ValidationError("INVALID_RESET_TOKEN", "Reset token is invalid or expired.")
+
+    cred.password_hash = hash_password(body.new_password)
+    cred.reset_token_hash = None
+    cred.reset_token_expires_at = None
+    await db.execute(
+        update(UserSession)
+        .where(UserSession.user_id == user.id)
+        .values(is_revoked=True, revoked_reason="PASSWORD_RESET")
+    )
+    await record_audit_log(
+        db,
+        actor_user_id=user.id,
+        actor_role=user.role,
+        action="PASSWORD_RESET_CONFIRMED",
+        target_type="USER",
+        target_id=str(user.id),
+    )
+    await db.commit()
+    return {"status": "password_updated"}
+
+
+@router.post("/change-password")
+async def change_password(
+    body: ChangePasswordRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    cred = await db.get(UserCredential, auth.user.id)
+    if cred is None or not verify_password(body.current_password, cred.password_hash):
+        raise AuthenticationError("INVALID_CURRENT_PASSWORD", "Current password is incorrect.")
+    cred.password_hash = hash_password(body.new_password)
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action="PASSWORD_CHANGED",
+        target_type="USER",
+        target_id=str(auth.user.id),
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {"status": "password_changed"}
+
+
+@router.post("/mfa/setup")
+async def setup_mfa(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    cred = await db.get(UserCredential, auth.user.id)
+    assert cred is not None
+    secret = generate_mfa_secret()
+    cred.mfa_secret = secret
+    await db.commit()
+    return {
+        "secret": secret,
+        "provisioning_uri": get_totp_uri(secret, auth.user.email),
+    }
+
+
+@router.post("/mfa/enable")
+async def enable_mfa(
+    body: MfaVerifyRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    cred = await db.get(UserCredential, auth.user.id)
+    if cred is None or not cred.mfa_secret:
+        raise ValidationError("MFA_NOT_INITIALIZED", "Run /auth/mfa/setup first.")
+    if not verify_totp_code(cred.mfa_secret, body.code):
+        raise ValidationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
+    cred.mfa_enabled = True
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action="MFA_ENABLED",
+        target_type="USER",
+        target_id=str(auth.user.id),
+    )
+    await db.commit()
+    return {"mfa_enabled": True}
+
+
+@router.post("/mfa/disable")
+async def disable_mfa(
+    body: MfaVerifyRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    cred = await db.get(UserCredential, auth.user.id)
+    if cred is None or not cred.mfa_enabled or not cred.mfa_secret:
+        raise ValidationError("MFA_NOT_ENABLED", "MFA is not currently enabled.")
+    if not verify_totp_code(cred.mfa_secret, body.code):
+        raise ValidationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
+    cred.mfa_enabled = False
+    cred.mfa_secret = None
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action="MFA_DISABLED",
+        target_type="USER",
+        target_id=str(auth.user.id),
+    )
+    await db.commit()
+    return {"mfa_enabled": False}
+
+
+@router.post("/step-up")
+async def issue_step_up_token(
+    body: StepUpRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Verify password or TOTP MFA to obtain a short-lived step-up auth token for risky transfers."""
+    settings = get_settings()
+    cred = await db.get(UserCredential, auth.user.id)
+    assert cred is not None
+    verified = False
+    if body.totp_code and cred.mfa_enabled and cred.mfa_secret:
+        verified = verify_totp_code(cred.mfa_secret, body.totp_code)
+    elif body.password:
+        verified = verify_password(body.password, cred.password_hash)
+
+    if not verified:
+        raise AuthenticationError("STEP_UP_VERIFICATION_FAILED", "Valid password or MFA code required.")
+
+    token = create_access_token(
+        user_id=str(auth.user.id),
+        role=auth.user.role,
+        session_id=str(auth.session.id),
+        email=auth.user.email,
+        scope="step_up",
+        expires_minutes=settings.step_up_token_expire_minutes,
+    )
+    return {
+        "step_up_token": token,
+        "expires_in": settings.step_up_token_expire_minutes * 60,
+    }
