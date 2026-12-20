@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     lockout_minutes: int = 15
     enable_dev_otp_echo: bool = True
     cookie_secure: bool = False
+    mfa_encryption_key: str | None = None
+    mfa_previous_encryption_key: str | None = None
 
     # Idempotency Retention
     financial_idempotency_retention_days: int = 90

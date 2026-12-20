@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Integer, String
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -40,6 +40,13 @@ class ReconciliationDiscrepancy(Base):
         CheckConstraint(
             "resolution_status IN ('OPEN','RESOLVED_RECOVERED','RESOLVED_IGNORED','ESCALATED')",
             name="chk_recon_resolution_status",
+        ),
+        Index(
+            "uq_open_recon_discrepancy",
+            "provider_reference",
+            "discrepancy_type",
+            unique=True,
+            postgresql_where=text("resolution_status = 'OPEN'"),
         ),
     )
 

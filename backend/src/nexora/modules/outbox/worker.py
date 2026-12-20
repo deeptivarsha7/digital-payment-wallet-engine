@@ -1,12 +1,15 @@
 import asyncio
 import json
 import logging
+import random
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import event as sa_event
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -99,6 +102,33 @@ class OutboxDispatcher:
 outbox_dispatcher = OutboxDispatcher()
 
 
+def _register_ws_post_commit_hook(
+    session: AsyncSession,
+    items: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """Defer WebSocket pushes until SQLAlchemy commits; discard them on rollback."""
+    if not items:
+        return
+    queued: list[tuple[str, dict[str, Any]]] = session.info.setdefault("_pending_ws_notifications", [])
+    queued.extend(items)
+    if session.info.get("_ws_after_commit_hook_registered"):
+        return
+    session.info["_ws_after_commit_hook_registered"] = True
+
+    @sa_event.listens_for(session.sync_session, "after_commit")
+    def _on_after_commit(_sync_session: Any) -> None:
+        batch = session.info.pop("_pending_ws_notifications", [])
+        session.info.pop("_ws_after_commit_hook_registered", None)
+        for uid, ws_msg in batch:
+            with suppress(RuntimeError):
+                asyncio.create_task(ws_hub.push_to_user(uid, ws_msg))
+
+    @sa_event.listens_for(session.sync_session, "after_rollback")
+    def _on_after_rollback(_sync_session: Any) -> None:
+        session.info.pop("_pending_ws_notifications", None)
+        session.info.pop("_ws_after_commit_hook_registered", None)
+
+
 async def handle_event_idempotently(
     session: AsyncSession,
     *,
@@ -106,6 +136,7 @@ async def handle_event_idempotently(
     event_type: str,
     payload: dict[str, Any],
     consumer_group: str = "notification_consumer",
+    pending_ws_out: list[tuple[str, dict[str, Any]]] | None = None,
 ) -> bool:
     """
     Idempotent consumer handler: deduplicates via PostgreSQL UNIQUE(event_id, consumer_group)
@@ -234,6 +265,7 @@ async def handle_event_idempotently(
             )
         )
 
+    created_ws_items: list[tuple[str, dict[str, Any]]] = []
     for uid_str, title, message, category, severity in notifications_to_emit:
         notif = Notification(
             user_id=uuid.UUID(uid_str),
@@ -246,20 +278,21 @@ async def handle_event_idempotently(
         )
         session.add(notif)
         await session.flush()
-        asyncio.create_task(
-            ws_hub.push_to_user(
-                uid_str,
-                {
-                    "type": "NOTIFICATION",
-                    "id": str(notif.id),
-                    "title": title,
-                    "message": message,
-                    "category": category,
-                    "severity": severity,
-                    "created_at": notif.created_at.isoformat(),
-                },
-            )
-        )
+        ws_payload = {
+            "type": "NOTIFICATION",
+            "id": str(notif.id),
+            "title": title,
+            "message": message,
+            "category": category,
+            "severity": severity,
+            "created_at": notif.created_at.isoformat(),
+        }
+        created_ws_items.append((uid_str, ws_payload))
+
+    if pending_ws_out is not None:
+        pending_ws_out.extend(created_ws_items)
+    else:
+        _register_ws_post_commit_hook(session, created_ws_items)
     return True
 
 
@@ -327,9 +360,27 @@ async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> d
             )
         await session.commit()
 
-    # Phase 2: Deliver outside any database transaction or row lock
+    # Phase 2: Deliver outside any database transaction or row lock (with lease renewal on slow batches)
     outcomes: list[tuple[ClaimedOutboxEvent, str | None, str | None]] = []
-    for item in claimed:
+    last_lease_renew = datetime.now(UTC)
+    renew_threshold_sec = max(1.0, settings.outbox_lease_seconds * 0.5)
+    for idx, item in enumerate(claimed):
+        if (datetime.now(UTC) - last_lease_renew).total_seconds() >= renew_threshold_sec:
+            remaining_ids = [rem.id for rem in claimed[idx:]]
+            async with factory() as renew_session:
+                new_expiry = datetime.now(UTC) + timedelta(seconds=settings.outbox_lease_seconds)
+                await renew_session.execute(
+                    update(OutboxEvent)
+                    .where(
+                        OutboxEvent.id.in_(remaining_ids),
+                        OutboxEvent.locked_by == claim_owner,
+                        OutboxEvent.status == OutboxStatus.PROCESSING.value,
+                    )
+                    .values(lease_expires_at=new_expiry)
+                )
+                await renew_session.commit()
+            last_lease_renew = datetime.now(UTC)
+
         try:
             deliv_channel = await outbox_dispatcher._deliver_to_broker(item)
             outcomes.append((item, deliv_channel, None))
@@ -339,6 +390,7 @@ async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> d
     published_count = 0
     failed_count = 0
     poison_count = 0
+    pending_ws_pushes: list[tuple[str, dict[str, Any]]] = []
 
     # Phase 3: Finalize statuses in a second short transaction
     async with factory() as session:
@@ -354,6 +406,7 @@ async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> d
                         event_id=item.id,
                         event_type=item.event_type,
                         payload=item.payload,
+                        pending_ws_out=pending_ws_pushes,
                     )
                 ev_row.status = OutboxStatus.PUBLISHED.value
                 ev_row.delivery_channel = fin_channel
@@ -394,6 +447,10 @@ async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> d
         OUTBOX_POISON_EVENTS.set(int(poison_gauge))
         await session.commit()
 
+    # Push live notifications only after PostgreSQL commit succeeds
+    for uid_str, ws_payload in pending_ws_pushes:
+        await ws_hub.push_to_user(uid_str, ws_payload)
+
     return {
         "published": published_count,
         "retried": failed_count,
@@ -414,7 +471,7 @@ KAFKA_EVENT_TOPICS = (
 
 
 async def run_kafka_consumer_loop() -> None:
-    """Consume events from Apache Kafka when KAFKA_ENABLED=true and process idempotently."""
+    """Supervised Kafka consumer loop with exponential backoff and post-commit WS fan-out."""
     settings = get_settings()
     if not settings.kafka_enabled:
         return
@@ -423,27 +480,43 @@ async def run_kafka_consumer_loop() -> None:
     except ImportError:
         return
 
-    consumer = AIOKafkaConsumer(
-        *KAFKA_EVENT_TOPICS,
-        bootstrap_servers=settings.kafka_bootstrap_servers,
-        group_id="nexora-notification-consumers",
-        auto_offset_reset="earliest",
-        enable_auto_commit=False,
-    )
-    await consumer.start()
     factory = get_session_factory()
-    try:
-        async for msg in consumer:
-            data = json.loads(msg.value.decode("utf-8"))
-            event_id = uuid.UUID(str(data["event_id"]))
-            async with factory() as session:
-                await handle_event_idempotently(
-                    session,
-                    event_id=event_id,
-                    event_type=str(data["event_type"]),
-                    payload=data.get("payload", {}),
-                )
-                await session.commit()
-            await consumer.commit()
-    finally:
-        await consumer.stop()
+    attempt = 0
+
+    while True:
+        consumer = AIOKafkaConsumer(
+            *KAFKA_EVENT_TOPICS,
+            bootstrap_servers=settings.kafka_bootstrap_servers,
+            group_id="nexora-notification-consumers",
+            auto_offset_reset="earliest",
+            enable_auto_commit=False,
+        )
+        try:
+            await consumer.start()
+            attempt = 0
+            async for msg in consumer:
+                data = json.loads(msg.value.decode("utf-8"))
+                event_id = uuid.UUID(str(data["event_id"]))
+                pending_ws: list[tuple[str, dict[str, Any]]] = []
+                async with factory() as session:
+                    await handle_event_idempotently(
+                        session,
+                        event_id=event_id,
+                        event_type=str(data["event_type"]),
+                        payload=data.get("payload", {}),
+                        pending_ws_out=pending_ws,
+                    )
+                    await session.commit()
+                for uid_str, ws_payload in pending_ws:
+                    await ws_hub.push_to_user(uid_str, ws_payload)
+                await consumer.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            attempt += 1
+            delay = min(30.0, 1.0 * (2 ** min(attempt, 5))) + random.uniform(0.0, 0.5)
+            logger.warning("Kafka consumer loop interrupted (attempt %s): %s; retrying in %.1fs", attempt, exc, delay)
+            await asyncio.sleep(delay)
+        finally:
+            with suppress(Exception):
+                await consumer.stop()

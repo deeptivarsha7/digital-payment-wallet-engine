@@ -28,6 +28,7 @@ from nexora.core.exceptions import (
 from nexora.core.metrics import TRANSACTIONS_TOTAL
 from nexora.core.money import validate_currency, validate_positive_minor
 from nexora.modules.account.models import LedgerAccount, WalletBalance
+from nexora.modules.ledger.invariants import validate_posting_template
 from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
 from nexora.modules.outbox.models import OutboxEvent
 from nexora.modules.transaction.models import TransactionStateHistory
@@ -351,6 +352,18 @@ async def post_double_entry_transaction(
             raise LedgerInvariantError(
                 f"Currency mismatch on account {acct.account_code}: expected {spec.code}, got {acct.currency}"
             )
+
+    validate_posting_template(
+        tx_type=tx_type,
+        status=status,
+        amount_minor=amount_minor,
+        fee_minor=fee_minor,
+        source_wallet_id=source_wallet_id,
+        destination_wallet_id=destination_wallet_id,
+        related_transaction_id=related_transaction_id,
+        leg_pairs=[(locked_map[leg.account_id][1], leg.entry_type, leg.amount_minor) for leg in legs],
+        existing_transaction=existing_transaction,
+    )
 
     # Calculate per-leg balance progression respecting each account's normal balance (DEBIT vs CREDIT)
     running_balance: dict[uuid.UUID, int] = {

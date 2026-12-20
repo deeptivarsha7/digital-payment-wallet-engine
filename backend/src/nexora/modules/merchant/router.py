@@ -381,8 +381,11 @@ async def pay_merchant(
 
                 merchant_wallet = await session.get(Wallet, merchant.wallet_id)
                 assert merchant_wallet is not None
-                if merchant_wallet.status in (WalletStatus.SUSPENDED.value, WalletStatus.CLOSED.value):
-                    raise ConflictError("MERCHANT_WALLET_UNAVAILABLE", "Merchant wallet cannot accept payments.")
+                if merchant_wallet.status != WalletStatus.ACTIVE.value:
+                    raise ConflictError(
+                        "MERCHANT_WALLET_UNAVAILABLE",
+                        f"Merchant wallet in status '{merchant_wallet.status}' cannot accept payments.",
+                    )
 
                 spec = validate_currency(link.currency if link else body.currency)
                 if merchant_wallet.currency != spec.code:

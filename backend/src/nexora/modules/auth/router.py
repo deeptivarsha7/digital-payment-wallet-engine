@@ -19,12 +19,15 @@ from nexora.core.exceptions import (
 from nexora.core.rate_limit import rate_limiter
 from nexora.core.security import (
     create_access_token,
+    decrypt_mfa_secret,
+    encrypt_mfa_secret,
     generate_mfa_secret,
     generate_numeric_otp,
     generate_opaque_token,
     get_totp_uri,
     hash_password,
     hash_token,
+    verify_dummy_password,
     verify_password,
     verify_totp_code,
 )
@@ -290,6 +293,7 @@ async def login(
     res = await db.execute(select(User).where(User.email == email_norm))
     user = res.scalar_one_or_none()
     if user is None:
+        verify_dummy_password(body.password)
         raise AuthenticationError("INVALID_CREDENTIALS", "Invalid email or password.")
 
     now = datetime.now(UTC)
@@ -341,7 +345,7 @@ async def login(
                 "Two-factor authentication code is required.",
                 details={"mfa_required": True},
             )
-        if not cred.mfa_secret or not verify_totp_code(cred.mfa_secret, body.totp_code):
+        if not cred.mfa_secret or not verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.totp_code):
             raise AuthenticationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
 
     user.failed_login_attempts = 0
@@ -528,6 +532,9 @@ async def verify_otp(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    await rate_limiter.check_and_increment(
+        f"auth:otp-verify:{auth.user.id}", limit=6, window_seconds=300
+    )
     cred = await db.get(UserCredential, auth.user.id)
     user = await db.get(User, auth.user.id)
     assert cred is not None and user is not None
@@ -561,6 +568,9 @@ async def resend_otp(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    await rate_limiter.check_and_increment(
+        f"auth:otp-resend:{auth.user.id}", limit=5, window_seconds=300
+    )
     if channel not in ("email", "phone"):
         raise ValidationError("INVALID_CHANNEL", "Channel must be 'email' or 'phone'.")
     settings = get_settings()
@@ -584,14 +594,18 @@ async def resend_otp(
 @router.post("/password-reset/request")
 async def request_password_reset(
     body: PasswordResetRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    ip_addr = request.client.host if request.client else "unknown"
+    await rate_limiter.check_and_increment(f"auth:pwreset-req:{ip_addr}", limit=5, window_seconds=300)
     settings = get_settings()
     res = await db.execute(select(User).where(User.email == body.email.strip().lower()))
     user = res.scalar_one_or_none()
     if user is None:
         return {"status": "if_account_exists_reset_sent"}
 
+    await rate_limiter.check_and_increment(f"auth:pwreset-user:{user.id}", limit=5, window_seconds=300)
     cred = await db.get(UserCredential, user.id)
     assert cred is not None
     raw_token = generate_opaque_token(24)
@@ -608,8 +622,11 @@ async def request_password_reset(
 @router.post("/password-reset/confirm")
 async def confirm_password_reset(
     body: PasswordResetConfirmRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    ip_addr = request.client.host if request.client else "unknown"
+    await rate_limiter.check_and_increment(f"auth:pwreset-confirm:{ip_addr}", limit=5, window_seconds=300)
     res = await db.execute(select(User).where(User.email == body.email.strip().lower()))
     user = res.scalar_one_or_none()
     if user is None:
@@ -655,6 +672,15 @@ async def change_password(
     if cred is None or not verify_password(body.current_password, cred.password_hash):
         raise AuthenticationError("INVALID_CURRENT_PASSWORD", "Current password is incorrect.")
     cred.password_hash = hash_password(body.new_password)
+    await db.execute(
+        update(UserSession)
+        .where(
+            UserSession.user_id == auth.user.id,
+            UserSession.id != auth.session.id,
+            UserSession.is_revoked.is_(False),
+        )
+        .values(is_revoked=True, revoked_reason="PASSWORD_CHANGED")
+    )
     await record_audit_log(
         db,
         actor_user_id=auth.user.id,
@@ -676,7 +702,7 @@ async def setup_mfa(
     cred = await db.get(UserCredential, auth.user.id)
     assert cred is not None
     secret = generate_mfa_secret()
-    cred.mfa_secret = secret
+    cred.mfa_secret = encrypt_mfa_secret(secret)
     await db.commit()
     return {
         "secret": secret,
@@ -690,10 +716,11 @@ async def enable_mfa(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    await rate_limiter.check_and_increment(f"auth:mfa:{auth.user.id}", limit=8, window_seconds=300)
     cred = await db.get(UserCredential, auth.user.id)
     if cred is None or not cred.mfa_secret:
         raise ValidationError("MFA_NOT_INITIALIZED", "Run /auth/mfa/setup first.")
-    if not verify_totp_code(cred.mfa_secret, body.code):
+    if not verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.code):
         raise ValidationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
     cred.mfa_enabled = True
     await record_audit_log(
@@ -714,10 +741,11 @@ async def disable_mfa(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    await rate_limiter.check_and_increment(f"auth:mfa:{auth.user.id}", limit=8, window_seconds=300)
     cred = await db.get(UserCredential, auth.user.id)
     if cred is None or not cred.mfa_enabled or not cred.mfa_secret:
         raise ValidationError("MFA_NOT_ENABLED", "MFA is not currently enabled.")
-    if not verify_totp_code(cred.mfa_secret, body.code):
+    if not verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.code):
         raise ValidationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
     cred.mfa_enabled = False
     cred.mfa_secret = None
@@ -739,13 +767,20 @@ async def issue_step_up_token(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    """Verify password or TOTP MFA to obtain a short-lived step-up auth token for risky transfers."""
+    """Enforce TOTP when MFA is enabled (no password bypass) or password otherwise for step-up auth."""
+    await rate_limiter.check_and_increment(f"auth:stepup:{auth.user.id}", limit=10, window_seconds=300)
     settings = get_settings()
     cred = await db.get(UserCredential, auth.user.id)
     assert cred is not None
     verified = False
-    if body.totp_code and cred.mfa_enabled and cred.mfa_secret:
-        verified = verify_totp_code(cred.mfa_secret, body.totp_code)
+    if cred.mfa_enabled:
+        if body.totp_code and cred.mfa_secret:
+            verified = verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.totp_code)
+        if not verified:
+            raise AuthenticationError(
+                "MFA_REQUIRED_FOR_STEP_UP",
+                "A valid TOTP code is required for step-up verification when MFA is enabled.",
+            )
     elif body.password:
         verified = verify_password(body.password, cred.password_hash)
 

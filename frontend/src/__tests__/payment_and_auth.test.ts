@@ -1,7 +1,17 @@
 // @vitest-environment jsdom
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, apiRequest, clearSessionState, getAccessToken, setAccessToken } from "../services/api";
-import { formatMinorSimple, toMinor } from "../utils/currency";
+import { StatusBadge } from "../components/StatusBadge";
+import {
+  ApiError,
+  apiRequest,
+  clearSessionState,
+  downloadProtectedFile,
+  getAccessToken,
+  setAccessToken,
+} from "../services/api";
+import { formatMinorSimple, parseMajorToMinorStrict, toMinor } from "../utils/currency";
 
 describe("Currency precision (decimal string minor units)", () => {
   it("converts major currency inputs deterministically without float drift", () => {
@@ -19,6 +29,13 @@ describe("Currency precision (decimal string minor units)", () => {
   it("formats minor units cleanly per ISO precision", () => {
     expect(formatMinorSimple(500, "JPY")).toContain("500");
     expect(formatMinorSimple(1250, "BHD")).toContain("1.250");
+  });
+
+  it("throws explicit errors on invalid inputs in parseMajorToMinorStrict", () => {
+    expect(parseMajorToMinorStrict("250.75", "INR")).toBe(25075);
+    expect(() => parseMajorToMinorStrict("10.123", "INR")).toThrow(/decimal places/i);
+    expect(() => parseMajorToMinorStrict("NaN", "USD")).toThrow(/invalid monetary format/i);
+    expect(() => parseMajorToMinorStrict("10", "XYZ")).toThrow(/unsupported currency/i);
   });
 });
 
@@ -106,5 +123,51 @@ describe("API service memory token lifecycle, CSRF refresh & error mapping", () 
       requestId: "req-9",
     });
     await expect(apiRequest("/failing")).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("refreshes expired access token automatically on protected file download", async () => {
+    setAccessToken("expired-dl-jwt");
+    vi.stubGlobal(
+      "URL",
+      Object.assign(URL, {
+        createObjectURL: vi.fn(() => "blob:nexapay-statement"),
+        revokeObjectURL: vi.fn(),
+      })
+    );
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/auth/refresh")) {
+        return new Response(JSON.stringify({ access_token: "fresh-dl-jwt" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const auth = (init?.headers as Record<string, string>)["Authorization"];
+      if (auth === "Bearer expired-dl-jwt") {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      expect(auth).toBe("Bearer fresh-dl-jwt");
+      return new Response("id,amount\n1,500\n", {
+        status: 200,
+        headers: { "content-type": "text/csv" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await downloadProtectedFile("/statements/export", "statement.csv");
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(getAccessToken()).toBe("fresh-dl-jwt");
+  });
+});
+
+describe("StatusBadge explicit financial states", () => {
+  it("renders distinct semantic styles for UNKNOWN, PROCESSING, PENDING, SUCCEEDED, and FAILED", () => {
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "SUCCEEDED" }))).toContain("badge-success");
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "PENDING" }))).toContain("badge-warning");
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "PROCESSING" }))).toContain("badge-warning");
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "UNKNOWN" }))).toContain("badge-warning");
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "FAILED" }))).toContain("badge-danger");
   });
 });

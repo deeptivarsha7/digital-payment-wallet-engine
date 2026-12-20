@@ -1,6 +1,7 @@
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -47,7 +48,8 @@ async def get_current_auth(
             raise AuthorizationError("ACCOUNT_LOCKED", "Your account is temporarily locked.")
 
         sess = await db.get(UserSession, session_id)
-        if sess is None or sess.is_revoked or sess.user_id != user.id:
+        now = datetime.now(UTC)
+        if sess is None or sess.is_revoked or sess.user_id != user.id or sess.expires_at <= now:
             raise AuthenticationError("SESSION_REVOKED", "Session has been revoked or expired.")
         # Detach cleanly before returning connection to pool
         db.expunge(user)

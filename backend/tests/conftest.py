@@ -2,6 +2,7 @@
 import os
 import socket
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncGenerator
@@ -9,6 +10,12 @@ from collections.abc import AsyncGenerator
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+
+_test_db_url = os.environ.get("TEST_DATABASE_URL")
+if _test_db_url:
+    os.environ["DATABASE_URL"] = _test_db_url
+    if "DATABASE_SYNC_URL" not in os.environ:
+        os.environ["DATABASE_SYNC_URL"] = _test_db_url.replace("+asyncpg", "+psycopg", 1)
 
 os.environ.setdefault("APP_ENV", "test")
 os.environ.setdefault("ENABLE_DEV_OTP_ECHO", "true")
@@ -22,17 +29,16 @@ os.environ.setdefault(
     "postgresql+psycopg://nexora@127.0.0.1:55433/nexora_wallet",
 )
 
-import nexora.models  # noqa: F401
-from nexora.core.config import get_settings
-from nexora.core.database import (
+from nexora.core.config import get_settings  # noqa: E402
+from nexora.core.database import (  # noqa: E402
     Base,
     configure_database,
     dispose_database,
     get_engine,
     get_session_factory,
 )
-from nexora.core.db_triggers import PG_INVARIANT_STATEMENTS
-from nexora.main import create_app
+from nexora.core.db_triggers import PG_INVARIANT_STATEMENTS  # noqa: E402
+from nexora.main import create_app  # noqa: E402
 
 
 def _port_open(host: str, port: int) -> bool:
@@ -42,12 +48,13 @@ def _port_open(host: str, port: int) -> bool:
 
 
 def _ensure_local_postgres_running() -> subprocess.Popen | None:
-    """Ensure local scratch PostgreSQL 18 test instance on port 55433 is running if no external DB is active."""
-    if os.getenv("CI") == "true":
+    """Ensure local scratch PostgreSQL 18 test instance on port 55433 is running unless TEST_DATABASE_URL/CI is set."""
+    if os.getenv("CI") == "true" or os.getenv("TEST_DATABASE_URL"):
         return None
     pg_bin = r"C:\Program Files\PostgreSQL\18\bin"
-    pg_dir = r"C:\Users\deept\.gemini\antigravity\brain\f4605367-dbf2-4c96-8feb-ebb6fc20800e\scratch\pgdata"
-    pg_sock = r"C:\Users\deept\.gemini\antigravity\brain\f4605367-dbf2-4c96-8feb-ebb6fc20800e\scratch"
+    pg_sock = os.path.join(tempfile.gettempdir(), "nexora_pg18_pytest")
+    os.makedirs(pg_sock, exist_ok=True)
+    pg_dir = os.path.join(pg_sock, "pgdata")
     pg_log = os.path.join(pg_sock, "pg_pytest.log")
     if not os.path.exists(os.path.join(pg_bin, "postgres.exe")):
         return None

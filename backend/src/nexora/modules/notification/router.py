@@ -1,7 +1,10 @@
 import asyncio
 import json
+import logging
 import uuid
 from collections import defaultdict
+from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
@@ -21,12 +24,17 @@ from nexora.modules.user.models import User
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
 
+logger = logging.getLogger("nexora.notifications")
+WS_PUBSUB_CHANNEL = "nexora:ws:notifications"
+
+
 class NotificationWebSocketHub:
-    """In-process WebSocket fan-out hub for live user transaction alerts."""
+    """In-process WebSocket fan-out hub with optional Redis Pub/Sub cross-instance relay."""
 
     def __init__(self) -> None:
         self._connections: dict[str, set[WebSocket]] = defaultdict(set)
         self._lock = asyncio.Lock()
+        self._instance_id = uuid.uuid4().hex
 
     async def connect(self, user_id: str, ws: WebSocket, *, max_connections: int = 5) -> bool:
         async with self._lock:
@@ -44,7 +52,7 @@ class NotificationWebSocketHub:
                 if not conns:
                     del self._connections[user_id]
 
-    async def push_to_user(self, user_id: str, payload: dict[str, Any]) -> None:
+    async def _push_local(self, user_id: str, payload: dict[str, Any]) -> None:
         async with self._lock:
             targets = list(self._connections.get(user_id, set()))
         if not targets:
@@ -58,6 +66,57 @@ class NotificationWebSocketHub:
                 dead.append(ws)
         for ws in dead:
             await self.disconnect(user_id, ws)
+
+    async def push_to_user(self, user_id: str, payload: dict[str, Any]) -> None:
+        """Push notification payload locally and relay across processes via Redis Pub/Sub."""
+        await self._push_local(user_id, payload)
+        redis_client = rate_limiter._redis
+        if redis_client is not None:
+            with suppress(Exception):
+                await redis_client.publish(
+                    WS_PUBSUB_CHANNEL,
+                    json.dumps(
+                        {"origin": self._instance_id, "user_id": user_id, "payload": payload},
+                        default=str,
+                    ),
+                )
+
+    async def run_redis_pubsub_listener(self) -> None:
+        """Supervised Redis Pub/Sub listener forwarding cross-instance WebSocket alerts."""
+        backoff = 1.0
+        while True:
+            redis_client = rate_limiter._redis
+            if redis_client is None:
+                await asyncio.sleep(5.0)
+                continue
+            pubsub = redis_client.pubsub()
+            try:
+                await pubsub.subscribe(WS_PUBSUB_CHANNEL)
+                backoff = 1.0
+                async for message in pubsub.listen():
+                    if message.get("type") != "message":
+                        continue
+                    raw_data = message.get("data")
+                    if not isinstance(raw_data, str):
+                        continue
+                    envelope = json.loads(raw_data)
+                    if envelope.get("origin") == self._instance_id:
+                        continue
+                    target_uid = envelope.get("user_id")
+                    payload = envelope.get("payload")
+                    if isinstance(target_uid, str) and isinstance(payload, dict):
+                        await self._push_local(target_uid, payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Redis WebSocket Pub/Sub listener error: %s", exc)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2)
+            finally:
+                with suppress(Exception):
+                    await pubsub.unsubscribe(WS_PUBSUB_CHANNEL)
+                with suppress(Exception):
+                    await pubsub.aclose()
 
 
 ws_hub = NotificationWebSocketHub()
@@ -158,6 +217,7 @@ async def notifications_websocket_endpoint(ws: WebSocket, ticket: str = Query(..
             or user.status != UserStatus.ACTIVE.value
             or sess is None
             or sess.is_revoked
+            or sess.expires_at <= datetime.now(UTC)
             or sess.user_id != user.id
         ):
             await ws.close(code=4401)

@@ -17,7 +17,7 @@ class UserCredential(Base):
     )
     password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    mfa_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    mfa_secret: Mapped[str | None] = mapped_column(String(256), nullable=True)
     transaction_pin_hash: Mapped[str | None] = mapped_column(String(512), nullable=True)
     email_otp_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     email_otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -5,11 +5,11 @@
 2. Reserve PostgreSQL idempotency scope atomically via `INSERT INTO idempotency_records ... ON CONFLICT DO NOTHING` (`UNIQUE(user_id, operation, idempotency_key)` + canonical SHA-256 request hash):
    - Replay with matching payload -> return cached response (`idempotent_replay=true`).
    - Reuse with different payload -> reject `422 IDEMPOTENCY_PAYLOAD_MISMATCH`.
-3. Evaluate deterministic Risk Engine (`ALLOW`, `REQUIRE_STEP_UP_AUTH` -> `428`, `REVIEW`, `REJECT`) after locking `TransactionLimit FOR UPDATE` so concurrent requests cannot race past daily or monthly spending limits.
-4. Lock `wallet_balances` rows in deterministic ascending `account_id` order (`SELECT ... FOR UPDATE`) with bounded retry on SQLSTATE `40P01` / `40001`.
-5. Verify non-negative available balance (`InsufficientFundsError` `409` if insufficient).
-6. Insert `ledger_transactions` header, `transaction_state_history`, balanced `DEBIT` & `CREDIT` `ledger_entries`, update `wallet_balances`, and append `TRANSFER_COMPLETED` to `outbox_events` in one ACID commit (`READ COMMITTED`).
-7. PostgreSQL deferred constraint triggers verify $\sum \text{DEBIT} = \sum \text{CREDIT}$, currency integrity across entry/account/transaction, overflow upper bounds (`<= 10^14`), and zero empty posted transactions at commit.
+3. Evaluate deterministic Risk Engine (`ALLOW`, `REQUIRE_STEP_UP_AUTH` -> `428`, `REVIEW`, `REJECT`) after locking `TransactionLimit FOR UPDATE` so concurrent requests cannot race past daily or monthly spending limits. Blocked/challenged `RiskAssessment` rows commit in an isolated audit session so financial rollbacks never erase risk evidence.
+4. Lock `wallet_balances` rows in deterministic ascending `account_id` order (`SELECT ... FOR UPDATE`), confirm both source and destination wallets are `ACTIVE`, and retry boundedly on SQLSTATE `40P01` / `40001`.
+5. Validate `PostingTemplate` invariants (`modules/ledger/invariants.py`) ensuring balanced legs reconcile strictly with header `amount_minor + fee_minor` and match per-transaction-type rules.
+6. Verify non-negative available balance (`InsufficientFundsError` `409` if insufficient), insert `ledger_transactions`, `transaction_state_history`, `ledger_entries`, update `wallet_balances`, and append `TRANSFER_COMPLETED` to `outbox_events` in one ACID commit (`READ COMMITTED`).
+7. PostgreSQL deferred constraint triggers verify $\sum \text{DEBIT} = \sum \text{CREDIT}$, header-to-leg amount reconciliation, currency/ownership matching (`fk_wb_account_currency` + `trg_verify_wb_ownership`), overflow upper bounds (`<= 10^14`), and zero empty posted transactions at commit. WebSocket notifications dispatch strictly **after** PostgreSQL commit succeeds.
 
 ## 2. Withdrawals with Holds (`POST /api/v1/withdrawals`)
 - Step 1 (Reserve): Debit `WALLET_AVAILABLE`, credit `WALLET_HELD`, insert `transaction_holds(status='ACTIVE')`.

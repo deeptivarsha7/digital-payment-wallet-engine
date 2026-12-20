@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -16,6 +16,12 @@ class Dispute(Base):
         CheckConstraint(
             "status IN ('OPEN','UNDER_REVIEW','RESOLVED_REFUNDED','RESOLVED_REJECTED','CLOSED')",
             name="chk_dispute_status",
+        ),
+        Index(
+            "uq_open_dispute_per_tx",
+            "transaction_id",
+            unique=True,
+            postgresql_where=text("status IN ('OPEN','UNDER_REVIEW')"),
         ),
     )
 

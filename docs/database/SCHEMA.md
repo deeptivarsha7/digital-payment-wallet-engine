@@ -1,6 +1,6 @@
 # NexaPay (Nexora Engine) — Database Schema & Accounting Model
 
-All schema migrations live in `backend/alembic/versions/` (`0001_initial_nexora_schema.py`, `0002_hardening_invariants.py`) and PostgreSQL invariant triggers live in `backend/src/nexora/core/db_triggers.py`.
+All schema migrations live in `backend/alembic/versions/` (`0001_initial_nexora_schema.py`, `0002_hardening_invariants.py`, `0003_audit_remediation.py`, `0004_security_invariants.py`) and PostgreSQL invariant triggers live in `backend/src/nexora/core/db_triggers.py`. See [Financial Accounting Invariants](file:///d:/DEEPTI/Projects/payment_system/docs/FINANCIAL_INVARIANTS.md).
 
 ---
 

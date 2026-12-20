@@ -9,9 +9,38 @@ from redis.asyncio import Redis
 from nexora.core.config import get_settings
 from nexora.core.exceptions import RateLimitExceededError
 
+_SLIDING_LIMIT_LUA = """
+local key = KEYS[1]
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+local cutoff = now_ms - window_ms
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    return -1
+end
+redis.call('ZADD', key, now_ms, member)
+redis.call('PEXPIRE', key, window_ms + 5000)
+return count + 1
+"""
+
+_SLIDING_RECORD_LUA = """
+local key = KEYS[1]
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local member = ARGV[3]
+local cutoff = now_ms - window_ms
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+redis.call('ZADD', key, now_ms, member)
+redis.call('PEXPIRE', key, window_ms + 10000)
+return redis.call('ZCARD', key)
+"""
+
 
 class RateLimiter:
-    """Hybrid Redis sliding-window rate limiter with in-memory fallback."""
+    """True sliding-window rate limiter using Redis sorted sets (Lua) with in-memory fallback."""
 
     def __init__(self) -> None:
         self._redis: Redis | None = None
@@ -36,16 +65,24 @@ class RateLimiter:
             self._redis = None
 
     async def check_and_increment(self, key: str, limit: int, window_seconds: int = 60) -> int:
-        """Increment request counter for key; raise RateLimitExceededError if limit exceeded."""
+        """Atomic true sliding-window counter; raises RateLimitExceededError when limit exceeded."""
         if self._redis is not None:
             try:
-                redis_key = f"nexora:rl:{key}:{int(time.time() // window_seconds)}"
-                count = await self._redis.incr(redis_key)
-                if count == 1:
-                    await self._redis.expire(redis_key, window_seconds + 5)
-                if count > limit:
+                now_ms = int(time.time() * 1000)
+                member = f"{now_ms}:{secrets.token_hex(6)}"
+                result = await self._redis.eval(
+                    _SLIDING_LIMIT_LUA,
+                    1,
+                    f"nexora:rl:z:{key}",
+                    str(now_ms),
+                    str(window_seconds * 1000),
+                    str(limit),
+                    member,
+                )
+                count_val = int(result)
+                if count_val < 0:
                     raise RateLimitExceededError(retry_after_seconds=window_seconds)
-                return int(count)
+                return count_val
             except RateLimitExceededError:
                 raise
             except Exception:
@@ -64,12 +101,14 @@ class RateLimiter:
             return len(q)
 
     async def get_recent_count(self, key: str, window_seconds: int = 60) -> int:
-        """Inspect current count in window without blocking (used by risk velocity checks)."""
+        """Inspect current sliding-window event count without incrementing."""
         if self._redis is not None:
             try:
-                redis_key = f"nexora:vel:{key}:{int(time.time() // window_seconds)}"
-                val = await self._redis.get(redis_key)
-                return int(val) if val else 0
+                now_ms = int(time.time() * 1000)
+                cutoff_ms = now_ms - (window_seconds * 1000)
+                redis_key = f"nexora:vel:z:{key}"
+                await self._redis.zremrangebyscore(redis_key, "-inf", cutoff_ms)
+                return int(await self._redis.zcard(redis_key))
             except Exception:
                 pass
         now = time.monotonic()
@@ -83,10 +122,16 @@ class RateLimiter:
     async def record_velocity_event(self, key: str, window_seconds: int = 300) -> int:
         if self._redis is not None:
             try:
-                redis_key = f"nexora:vel:{key}:{int(time.time() // window_seconds)}"
-                count = await self._redis.incr(redis_key)
-                if count == 1:
-                    await self._redis.expire(redis_key, window_seconds + 10)
+                now_ms = int(time.time() * 1000)
+                member = f"{now_ms}:{secrets.token_hex(6)}"
+                count = await self._redis.eval(
+                    _SLIDING_RECORD_LUA,
+                    1,
+                    f"nexora:vel:z:{key}",
+                    str(now_ms),
+                    str(window_seconds * 1000),
+                    member,
+                )
                 return int(count)
             except Exception:
                 pass

@@ -42,6 +42,8 @@ NexaPay is an ACID-compliant digital wallet platform and append-only double-entr
 
 See deep-dive technical docs:
 - [System Architecture & Atomic Transfer Sequence](docs/architecture/ARCHITECTURE.md)
+- [Financial Accounting Invariants](docs/FINANCIAL_INVARIANTS.md)
+- [Threat Model & Mitigation Matrix](docs/THREAT_MODEL.md)
 - [Relational ER Diagram & Accounting Model](docs/database/SCHEMA.md)
 - [End-to-End Payment Workflows](docs/workflows/PAYMENT_WORKFLOWS.md)
 - [REST API & WebSocket Specification](docs/api/API_SPEC.md)
@@ -55,7 +57,7 @@ See deep-dive technical docs:
 ```text
 payment_system/
 ├── backend/
-│   ├── alembic/                     # Async Alembic env + 0001/0002/0003 migrations & PG triggers
+│   ├── alembic/                     # Async Alembic env + 0001..0004 migrations & PG triggers
 │   ├── src/nexora/
 │   │   ├── core/                    # Config validator, DB engine, triggers, money, security, metrics
 │   │   ├── modules/                 # auth, wallet, ledger, transfer, funding, withdrawal, merchant,
@@ -123,14 +125,14 @@ For local testing after running `nexora.seed` (never exposed in customer-facing 
 All checks executed against real **PostgreSQL 18.4**:
 
 - **Ruff Lint**: `ruff check src tests alembic` -> **All checks passed**
-- **Mypy Type Check**: `mypy src` -> **Success: no issues found in 88 source files**
-- **Alembic Lifecycle**: `alembic upgrade head && alembic downgrade base && alembic upgrade head` (`0001` -> `0002` -> `0003`) -> **Passed**
-- **Backend Automated Test Suite (`pytest -v --tb=short`)**: **24 / 24 passed in 24.33s** (`0` warnings, `0` failures)
+- **Mypy Type Check**: `mypy src` -> **Success: no issues found in 90 source files**
+- **Alembic Lifecycle**: `alembic upgrade head && alembic downgrade base && alembic upgrade head` (`0001` -> `0002` -> `0003` -> `0004`) -> **Passed**
+- **Backend Automated Test Suite (`pytest -v --tb=short`)**: **32 / 32 passed in 131.36s** (`0` warnings, `0` failures)
   - `100` concurrent `₹100` withdrawals against `₹1,000` balance -> **10 succeeded (`201`), 90 rejected (`409`)**, final balance `₹0.00`
   - Daily spending limit boundary race (`5` simultaneous requests at limit) -> **1 succeeded (`201`), 4 blocked (`403`)**
   - Concurrent partial refunds (`3` simultaneous refunds on `₹100`) -> **2 succeeded (`201`), 1 rejected (`422`)**
   - `10 A -> B` + `10 B -> A` simultaneous transfers -> **20/20 succeeded, 0 deadlocks**
-  - `5`-way concurrent refresh rotation -> **1 succeeded (`200`), 4 blocked (`401`)**, cross-session step-up blocked (`401`)
-  - Hypothesis property-based minor-unit & zero-sum conservation tests + PostgreSQL `UPDATE/DELETE/TRUNCATE` triggers
+  - `5`-way concurrent refresh rotation -> **1 succeeded (`200`), 4 blocked (`401`)**, cross-session step-up & MFA password bypass blocked (`401`), encrypted TOTP (`enc:v1:...`), and isolated rejected risk audit persistence verified
+  - Hypothesis property-based minor-unit & zero-sum conservation tests, PostgreSQL `PostingTemplate` + header/leg reconciliation & `wallet_balances` ownership triggers, and clean empty-DB Alembic migration parity test
 - **Reconciliation & `UNKNOWN` Recovery CLI (`python -m nexora.workers.reconciler --once --strict`)**: **Passed (`exit 0`)**, `16` accounts audited, `0` unbalanced transactions, `0` projection drift
-- **Frontend Suite & Build (`npm test && tsc -b && vite build`)**: **4 / 4 Vitest passed** + **Built in 11.51s** (`✓ 1605 modules transformed`)
+- **Frontend Suite & Build (`npm test && tsc -b && vite build`)**: **7 / 7 Vitest passed** + **Built in 16.37s** (`✓ 1606 modules transformed`)

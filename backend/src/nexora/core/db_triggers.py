@@ -11,16 +11,24 @@ PG_INVARIANT_STATEMENTS: list[str] = [
         v_currency_count INTEGER;
         v_acct_currency VARCHAR(3);
         v_tx_currency VARCHAR(3);
+        v_tx_amount BIGINT;
+        v_tx_fee BIGINT;
+        v_tx_type VARCHAR(32);
+        v_expected_unit BIGINT;
     BEGIN
         SELECT currency INTO v_acct_currency FROM ledger_accounts WHERE id = NEW.account_id;
         IF v_acct_currency IS DISTINCT FROM NEW.currency THEN
             RAISE EXCEPTION 'Ledger entry currency (%) does not match account currency (%)', NEW.currency, v_acct_currency;
         END IF;
 
-        SELECT currency INTO v_tx_currency FROM ledger_transactions WHERE id = NEW.transaction_id;
+        SELECT currency, amount_minor, fee_minor, tx_type
+        INTO v_tx_currency, v_tx_amount, v_tx_fee, v_tx_type
+        FROM ledger_transactions WHERE id = NEW.transaction_id;
         IF v_tx_currency IS DISTINCT FROM NEW.currency THEN
             RAISE EXCEPTION 'Ledger entry currency (%) does not match transaction currency (%)', NEW.currency, v_tx_currency;
         END IF;
+
+        v_expected_unit := v_tx_amount + v_tx_fee;
 
         SELECT
             COALESCE(SUM(CASE WHEN entry_type = 'DEBIT' THEN amount_minor ELSE 0 END), 0),
@@ -39,6 +47,12 @@ PG_INVARIANT_STATEMENTS: list[str] = [
         END IF;
         IF v_debits <> v_credits THEN
             RAISE EXCEPTION 'Ledger transaction % is unbalanced: debits=% credits=%', NEW.transaction_id, v_debits, v_credits;
+        END IF;
+        IF v_debits < v_expected_unit OR (v_debits % v_expected_unit) <> 0 THEN
+            RAISE EXCEPTION 'Ledger transaction % entry sum (%) does not reconcile with header amount (%)', NEW.transaction_id, v_debits, v_expected_unit;
+        END IF;
+        IF v_tx_type <> 'WITHDRAWAL' AND v_debits <> v_expected_unit THEN
+            RAISE EXCEPTION 'Single-phase transaction % (%) entry sum (%) must strictly equal header amount (%)', NEW.transaction_id, v_tx_type, v_debits, v_expected_unit;
         END IF;
         RETURN NULL;
     END;
@@ -140,10 +154,36 @@ PG_INVARIANT_STATEMENTS: list[str] = [
     FOR EACH STATEMENT
     EXECUTE FUNCTION fn_forbid_truncate();
     """,
+    """
+    CREATE OR REPLACE FUNCTION fn_verify_wb_ownership()
+    RETURNS TRIGGER AS $$
+    DECLARE
+        v_acct_wallet_id UUID;
+        v_acct_currency VARCHAR(3);
+    BEGIN
+        SELECT wallet_id, currency INTO v_acct_wallet_id, v_acct_currency
+        FROM ledger_accounts WHERE id = NEW.account_id;
+        IF v_acct_wallet_id IS DISTINCT FROM NEW.wallet_id OR v_acct_currency IS DISTINCT FROM NEW.currency THEN
+            RAISE EXCEPTION 'wallet_balances (wallet_id=%, currency=%) does not match ledger_accounts (wallet_id=%, currency=%)',
+                NEW.wallet_id, NEW.currency, v_acct_wallet_id, v_acct_currency;
+        END IF;
+        RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
+    """,
+    "DROP TRIGGER IF EXISTS trg_verify_wb_ownership ON wallet_balances;",
+    """
+    CREATE TRIGGER trg_verify_wb_ownership
+    BEFORE INSERT OR UPDATE ON wallet_balances
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_verify_wb_ownership();
+    """,
     "REVOKE UPDATE, DELETE, TRUNCATE ON ledger_entries, audit_logs FROM PUBLIC;",
 ]
 
 PG_DROP_INVARIANT_STATEMENTS: list[str] = [
+    "DROP TRIGGER IF EXISTS trg_verify_wb_ownership ON wallet_balances;",
+    "DROP FUNCTION IF EXISTS fn_verify_wb_ownership();",
     "DROP TRIGGER IF EXISTS trg_no_truncate_audit_logs ON audit_logs;",
     "DROP TRIGGER IF EXISTS trg_no_truncate_ledger_entries ON ledger_entries;",
     "DROP FUNCTION IF EXISTS fn_forbid_truncate();",

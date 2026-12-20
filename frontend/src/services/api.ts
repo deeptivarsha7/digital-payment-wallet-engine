@@ -152,12 +152,21 @@ export async function apiRequest<T>(
 }
 
 export async function downloadProtectedFile(path: string, filename: string) {
-  const resp = await fetch(`${API_BASE}${path}`, {
-    credentials: "include",
-    headers: inMemoryAccessToken ? { Authorization: `Bearer ${inMemoryAccessToken}` } : {},
-  });
+  const fetchFile = (token: string | null) =>
+    fetch(`${API_BASE}${path}`, {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+
+  let resp = await fetchFile(inMemoryAccessToken);
+  if (resp.status === 401) {
+    const newAccess = await attemptTokenRefresh();
+    if (newAccess) {
+      resp = await fetchFile(newAccess);
+    }
+  }
   if (!resp.ok) {
-    throw new ApiError(resp.status, "DOWNLOAD_FAILED", "Could not download file.");
+    throw new ApiError(resp.status, "DOWNLOAD_FAILED", `Could not download file (HTTP ${resp.status}).`);
   }
   const blob = await resp.blob();
   const url = URL.createObjectURL(blob);

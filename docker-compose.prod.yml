@@ -1,0 +1,33 @@
+# Production Docker Compose Override Example (fail-closed, non-default secrets required)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+services:
+  postgres:
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set for production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set for production}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set for production}
+
+  backend:
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      ENABLE_DEV_OTP_ECHO: "false"
+      COOKIE_SECURE: "true"
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-nexora_app}:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set >=32 char random JWT_SECRET_KEY}
+      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:?Set >=32 char random PROVIDER_WEBHOOK_SECRET}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set >=32 char random MFA_ENCRYPTION_KEY}
+      MFA_PREVIOUS_ENCRYPTION_KEY: ${MFA_PREVIOUS_ENCRYPTION_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set explicit allowed production HTTPS origins JSON array}
+
+  reconciler:
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-nexora_app}:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set >=32 char random JWT_SECRET_KEY}
+      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:?Set >=32 char random PROVIDER_WEBHOOK_SECRET}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set >=32 char random MFA_ENCRYPTION_KEY}

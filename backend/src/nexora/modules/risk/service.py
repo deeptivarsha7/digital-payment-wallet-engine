@@ -6,8 +6,10 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.database import get_session_factory
 from nexora.core.enums import RiskDecision, TransactionStatus, TransactionType, WalletStatus
 from nexora.core.exceptions import RiskRejectedError
+from nexora.core.logging import request_id_ctx
 from nexora.core.metrics import RISK_DECISIONS_TOTAL
 from nexora.core.money import validate_currency
 from nexora.core.rate_limit import rate_limiter
@@ -216,7 +218,42 @@ async def evaluate_outgoing_risk(
     meta: dict[str, Any] = {
         "step_up_verified": step_up_verified,
         "destination_wallet_id": str(destination_wallet_id) if destination_wallet_id else None,
+        "request_id": request_id_ctx.get("-"),
     }
+    RISK_DECISIONS_TOTAL.labels(decision=decision.value, operation=operation).inc()
+
+    if enforce and decision != RiskDecision.ALLOW:
+        # Persist rejected/challenged/review assessment in an independent committed transaction
+        # so an outer financial rollback never erases security/fraud decision audit evidence.
+        assessment_id = uuid.uuid4()
+        async with get_session_factory()() as audit_sess:
+            audit_row = RiskAssessment(
+                id=assessment_id,
+                user_id=user_id,
+                wallet_id=wallet.id,
+                operation=operation,
+                amount_minor=amount_minor,
+                currency=spec.code,
+                decision=decision.value,
+                risk_score=score,
+                reason_codes=reason_codes,
+                metadata_json=meta,
+            )
+            audit_sess.add(audit_row)
+            await audit_sess.commit()
+
+        raise RiskRejectedError(
+            code=f"RISK_{decision.value}",
+            message=(
+                "Additional step-up authentication required for this transaction."
+                if decision == RiskDecision.REQUIRE_STEP_UP_AUTH
+                else f"Transaction blocked by risk policy ({', '.join(reason_codes)})."
+            ),
+            decision=decision.value,
+            reason_codes=reason_codes,
+            assessment_id=str(assessment_id),
+        )
+
     assessment = RiskAssessment(
         user_id=user_id,
         wallet_id=wallet.id,
@@ -230,20 +267,6 @@ async def evaluate_outgoing_risk(
     )
     session.add(assessment)
     await session.flush()
-    RISK_DECISIONS_TOTAL.labels(decision=decision.value, operation=operation).inc()
-
-    if enforce and decision != RiskDecision.ALLOW:
-        raise RiskRejectedError(
-            code=f"RISK_{decision.value}",
-            message=(
-                "Additional step-up authentication required for this transaction."
-                if decision == RiskDecision.REQUIRE_STEP_UP_AUTH
-                else f"Transaction blocked by risk policy ({', '.join(reason_codes)})."
-            ),
-            decision=decision.value,
-            reason_codes=reason_codes,
-            assessment_id=str(assessment.id),
-        )
 
     return RiskResult(
         assessment=assessment,

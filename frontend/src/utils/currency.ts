@@ -20,23 +20,40 @@ export const SUPPORTED_CURRENCIES: Record<string, CurrencySpec> = {
  * Deterministic string-based decimal parser converting major currency amounts into
  * integer minor units without IEEE-754 floating-point multiplication drift.
  */
-export function toMinor(majorInput: string, currency: string): number {
-  const spec = SUPPORTED_CURRENCIES[currency.toUpperCase()];
-  const digits = spec ? spec.minorUnitDigits : 2;
+export function parseMajorToMinorStrict(majorInput: string, currency: string): number {
+  const code = currency.toUpperCase();
+  const spec = SUPPORTED_CURRENCIES[code];
+  if (!spec) {
+    throw new Error(`Unsupported currency: ${currency}`);
+  }
+  const digits = spec.minorUnitDigits;
   const clean = majorInput.trim();
-  if (!/^\d+(\.\d+)?$/.test(clean)) return 0;
+  if (!/^\d+(\.\d+)?$/.test(clean)) {
+    throw new Error(`Invalid monetary format for ${code}`);
+  }
 
   const [wholePart, fracPart = ""] = clean.split(".");
   if (fracPart.length > digits) {
-    // Reject overly precise inputs rather than silently rounding up/down
     const extra = fracPart.slice(digits);
-    if (!/^0*$/.test(extra)) return 0;
+    if (!/^0*$/.test(extra)) {
+      throw new Error(`Too many decimal places for ${code} (max ${digits})`);
+    }
   }
   const paddedFrac = fracPart.slice(0, digits).padEnd(digits, "0");
   const combined = `${wholePart}${paddedFrac}`.replace(/^0+/, "") || "0";
   const result = Number.parseInt(combined, 10);
-  if (!Number.isSafeInteger(result) || result <= 0) return 0;
+  if (!Number.isSafeInteger(result) || result <= 0 || result > 100_000_000_000_000) {
+    throw new Error(`Amount out of supported integer bounds for ${code}`);
+  }
   return result;
+}
+
+export function toMinor(majorInput: string, currency: string): number {
+  try {
+    return parseMajorToMinorStrict(majorInput, currency);
+  } catch {
+    return 0;
+  }
 }
 
 export function formatMinorSimple(minor: number, currency: string): string {

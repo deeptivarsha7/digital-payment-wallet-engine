@@ -55,6 +55,7 @@ async def execute_p2p_transfer(
         "source_wallet_id": str(source_wallet_id) if source_wallet_id else None,
         "amount_minor": amount_minor,
         "currency": spec.code,
+        "category": category,
         "description": description or "",
     }
     idem = await acquire_idempotency(
@@ -96,8 +97,11 @@ async def execute_p2p_transfer(
     recipient_wallet = await get_default_wallet_for_user(
         session, user_id=recipient.id, currency=spec.code
     )
-    if recipient_wallet.status in (WalletStatus.SUSPENDED.value, WalletStatus.CLOSED.value):
-        raise ConflictError("RECIPIENT_WALLET_UNAVAILABLE", "Recipient wallet cannot receive funds.")
+    if recipient_wallet.status != WalletStatus.ACTIVE.value:
+        raise ConflictError(
+            "RECIPIENT_WALLET_UNAVAILABLE",
+            f"Recipient wallet in status '{recipient_wallet.status}' cannot receive funds.",
+        )
 
     risk_res = await evaluate_outgoing_risk(
         session,

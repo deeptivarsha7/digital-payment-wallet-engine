@@ -13,7 +13,7 @@ from sqlalchemy import text
 from nexora.core.config import get_settings
 from nexora.core.database import dispose_database, get_engine, get_session_factory
 from nexora.core.exceptions import NexoraError
-from nexora.core.logging import configure_logging, request_id_ctx
+from nexora.core.logging import configure_logging, request_id_ctx, sanitize_validation_issues
 from nexora.core.metrics import HTTP_REQUEST_DURATION_SECONDS, HTTP_REQUESTS_TOTAL, metrics_payload
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.admin.router import router as admin_router
@@ -25,6 +25,7 @@ from nexora.modules.idempotency.service import purge_expired_idempotency_records
 from nexora.modules.merchant.router import merchant_payments_router, merchants_router
 from nexora.modules.notification.router import (
     notifications_websocket_endpoint,
+    ws_hub,
 )
 from nexora.modules.notification.router import (
     router as notification_router,
@@ -89,6 +90,8 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(_outbox_loop()))
         tasks.append(asyncio.create_task(_recurring_loop()))
         tasks.append(asyncio.create_task(_idempotency_purge_loop()))
+        if settings.redis_enabled:
+            tasks.append(asyncio.create_task(ws_hub.run_redis_pubsub_listener()))
         if settings.kafka_enabled:
             tasks.append(asyncio.create_task(run_kafka_consumer_loop()))
 
@@ -130,44 +133,92 @@ def create_app() -> FastAPI:
         req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         token = request_id_ctx.set(req_id)
 
-        content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > settings.max_request_body_bytes:
-            request_id_ctx.reset(token)
-            return JSONResponse(
-                status_code=413,
-                content={
-                    "error": {
-                        "code": "PAYLOAD_TOO_LARGE",
-                        "message": "Request body exceeds maximum allowed size.",
-                        "request_id": req_id,
-                    }
-                },
-            )
-
-        start = time.perf_counter()
         try:
-            response = await call_next(request)
-        finally:
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    parsed_len = int(content_length)
+                except ValueError:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": {
+                                "code": "INVALID_CONTENT_LENGTH",
+                                "message": "Invalid Content-Length header.",
+                                "request_id": req_id,
+                            }
+                        },
+                    )
+                if parsed_len > settings.max_request_body_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "error": {
+                                "code": "PAYLOAD_TOO_LARGE",
+                                "message": "Request body exceeds maximum allowed size.",
+                                "request_id": req_id,
+                            }
+                        },
+                    )
+
+            # Enforce streaming body limit even when Content-Length header is omitted (e.g. chunked uploads)
+            bytes_received = 0
+            orig_receive = request._receive
+
+            async def capped_receive():
+                nonlocal bytes_received
+                message = await orig_receive()
+                if message.get("type") == "http.request":
+                    bytes_received += len(message.get("body", b""))
+                    if bytes_received > settings.max_request_body_bytes:
+                        raise NexoraError(
+                            code="PAYLOAD_TOO_LARGE",
+                            message="Request body exceeds maximum allowed size.",
+                            status_code=413,
+                        )
+                return message
+
+            request._receive = capped_receive
+
+            start = time.perf_counter()
+            response: Response | None = None
+            try:
+                response = await call_next(request)
+            except NexoraError as exc:
+                response = JSONResponse(
+                    status_code=exc.status_code,
+                    content={
+                        "error": {
+                            "code": exc.code,
+                            "message": exc.message,
+                            "details": exc.details,
+                            "request_id": req_id,
+                        }
+                    },
+                )
             elapsed = time.perf_counter() - start
 
-        path_label = request.url.path
-        HTTP_REQUESTS_TOTAL.labels(
-            method=request.method,
-            path=path_label,
-            status=str(response.status_code),
-        ).inc()
-        HTTP_REQUEST_DURATION_SECONDS.labels(method=request.method, path=path_label).observe(elapsed)
+            route_obj = request.scope.get("route")
+            path_label = getattr(route_obj, "path", None) or request.url.path
+            status_str = str(response.status_code) if response is not None else "500"
+            HTTP_REQUESTS_TOTAL.labels(
+                method=request.method,
+                path=path_label,
+                status=status_str,
+            ).inc()
+            HTTP_REQUEST_DURATION_SECONDS.labels(method=request.method, path=path_label).observe(elapsed)
 
-        response.headers["X-Request-ID"] = req_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-        if path_label.startswith("/api/v1"):
-            response.headers["Cache-Control"] = "no-store"
-
-        request_id_ctx.reset(token)
-        return response
+            if response is not None:
+                response.headers["X-Request-ID"] = req_id
+                response.headers["X-Content-Type-Options"] = "nosniff"
+                response.headers["X-Frame-Options"] = "DENY"
+                response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+                response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+                if request.url.path.startswith("/api/v1"):
+                    response.headers["Cache-Control"] = "no-store"
+            return response
+        finally:
+            request_id_ctx.reset(token)
 
     @app.exception_handler(NexoraError)
     async def nexora_error_handler(request: Request, exc: NexoraError):
@@ -191,7 +242,7 @@ def create_app() -> FastAPI:
                 "error": {
                     "code": "REQUEST_VALIDATION_FAILED",
                     "message": "Request validation failed.",
-                    "details": {"issues": exc.errors()},
+                    "details": {"issues": sanitize_validation_issues(exc.errors())},
                     "request_id": request_id_ctx.get("-"),
                 }
             },

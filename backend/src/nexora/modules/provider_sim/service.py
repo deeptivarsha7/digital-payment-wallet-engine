@@ -16,7 +16,12 @@ from nexora.core.enums import (
     TransactionStatus,
     TransactionType,
 )
-from nexora.core.exceptions import ConflictError, NotFoundError, StateTransitionError
+from nexora.core.exceptions import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    StateTransitionError,
+)
 from nexora.core.money import format_minor
 from nexora.core.security import sign_webhook_payload, verify_webhook_signature
 from nexora.modules.ledger.models import LedgerTransaction
@@ -27,6 +32,11 @@ from nexora.modules.ledger.service import (
     get_wallet_accounts,
     post_double_entry_transaction,
     transition_transaction_status,
+)
+from nexora.modules.provider_sim.base import (
+    PaymentProviderAdapter,
+    ProviderOperationRegistration,
+    ProviderStatusSnapshot,
 )
 from nexora.modules.provider_sim.models import ProviderTransaction, WebhookEvent
 from nexora.modules.wallet.models import TransactionHold
@@ -456,3 +466,81 @@ async def _handle_withdrawal_webhook(
         )
         hold.status = HoldStatus.RELEASED.value
         hold.updated_at = datetime.now(UTC)
+
+
+class SimulatorProviderAdapter:
+    """Built-in simulator implementing PaymentProviderAdapter (no real banking network calls)."""
+
+    provider_name: str = "SIMULATOR"
+
+    async def register_operation(
+        self,
+        session: AsyncSession,
+        *,
+        provider_reference: str,
+        operation_type: str,
+        internal_transaction_id: uuid.UUID,
+        amount_minor: int,
+        currency: str,
+        sim_mode: ProviderSimMode,
+    ) -> ProviderOperationRegistration:
+        ptx = await register_provider_operation(
+            session,
+            provider_reference=provider_reference,
+            operation_type=operation_type,
+            internal_transaction_id=internal_transaction_id,
+            amount_minor=amount_minor,
+            currency=currency,
+            sim_mode=sim_mode,
+        )
+        return ProviderOperationRegistration(
+            provider_name=self.provider_name,
+            provider_reference=ptx.provider_reference,
+            provider_status=ptx.status,
+            failure_reason=ptx.failure_reason,
+        )
+
+    async def fetch_status(
+        self,
+        session: AsyncSession,
+        *,
+        provider_reference: str,
+    ) -> ProviderStatusSnapshot | None:
+        ptx = (
+            await session.execute(
+                select(ProviderTransaction).where(ProviderTransaction.provider_reference == provider_reference)
+            )
+        ).scalar_one_or_none()
+        if ptx is None:
+            return None
+        return ProviderStatusSnapshot(
+            provider_name=self.provider_name,
+            provider_reference=ptx.provider_reference,
+            operation_type=ptx.operation_type,
+            internal_transaction_id=ptx.internal_transaction_id,
+            status=ptx.status,
+            amount_minor=ptx.amount_minor,
+            currency=ptx.currency,
+        )
+
+    def verify_signature(self, raw_body: bytes, signature_header: str) -> bool:
+        ts, _, sig = signature_header.partition(":")
+        if not ts or not sig:
+            return False
+        try:
+            verify_webhook_signature(raw_body, ts, sig)
+            return True
+        except AuthenticationError:
+            return False
+
+    def sign_payload(self, payload: dict[str, Any]) -> tuple[bytes, str]:
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        ts = str(int(datetime.now(UTC).timestamp()))
+        return raw_body, sign_webhook_payload(raw_body, ts)
+
+
+_simulator_adapter = SimulatorProviderAdapter()
+
+
+def get_provider_adapter() -> PaymentProviderAdapter:
+    return _simulator_adapter

@@ -66,8 +66,8 @@ def parse_major_to_minor(major_value: str | Decimal, currency: str) -> int:
         dec = Decimal(str(major_value).strip())
     except (InvalidOperation, ValueError) as exc:
         raise ValidationError("INVALID_AMOUNT", f"Invalid decimal amount '{major_value}'.") from exc
-    if dec <= 0:
-        raise ValidationError("INVALID_AMOUNT", "Amount must be greater than zero.")
+    if not dec.is_finite() or dec <= 0:
+        raise ValidationError("INVALID_AMOUNT", "Amount must be finite and greater than zero.")
     factor = Decimal(10) ** spec.minor_unit_digits
     scaled = dec * factor
     if scaled != scaled.to_integral_value():
@@ -75,4 +75,4 @@ def parse_major_to_minor(major_value: str | Decimal, currency: str) -> int:
             "INVALID_DECIMAL_PRECISION",
             f"Currency {spec.code} supports at most {spec.minor_unit_digits} decimal places.",
         )
-    return int(scaled)
+    return validate_positive_minor(int(scaled))

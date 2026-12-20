@@ -66,15 +66,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     let cancelled = false;
     let ws: WebSocket | null = null;
-    (async () => {
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    const connectWebSocket = async () => {
+      if (cancelled) return;
       try {
         const { ticket } = await apiRequest<{ ticket: string }>("/auth/ws-ticket", { method: "POST" });
         if (cancelled) return;
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wsUrl = `${proto}//${window.location.host}/ws/notifications?ticket=${encodeURIComponent(ticket)}`;
         ws = new WebSocket(wsUrl);
-        ws.onopen = () => setWsConnected(true);
-        ws.onclose = () => setWsConnected(false);
+        ws.onopen = () => {
+          attempt = 0;
+          setWsConnected(true);
+        };
+        ws.onclose = () => {
+          setWsConnected(false);
+          if (!cancelled) {
+            attempt += 1;
+            const delayMs = Math.min(15000, 1000 * Math.pow(2, Math.min(attempt - 1, 4)));
+            reconnectTimer = window.setTimeout(() => {
+              void connectWebSocket();
+            }, delayMs);
+          }
+        };
         ws.onmessage = (ev) => {
           try {
             const data = JSON.parse(ev.data);
@@ -100,10 +116,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       } catch {
         setWsConnected(false);
+        if (!cancelled) {
+          attempt += 1;
+          const delayMs = Math.min(15000, 1000 * Math.pow(2, Math.min(attempt - 1, 4)));
+          reconnectTimer = window.setTimeout(() => {
+            void connectWebSocket();
+          }, delayMs);
+        }
       }
-    })();
+    };
+
+    void connectWebSocket();
     return () => {
       cancelled = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
   }, [user, refreshAll]);

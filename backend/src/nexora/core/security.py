@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import secrets
@@ -8,6 +9,7 @@ import jwt
 import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from nexora.core.config import get_settings
 from nexora.core.exceptions import AuthenticationError
@@ -19,6 +21,8 @@ _password_hasher = PasswordHasher(
     hash_len=32,
     salt_len=16,
 )
+_DUMMY_ARGON2_HASH = _password_hasher.hash("nexora-dummy-timing-equalizer-secret-2026")
+_MFA_ENC_PREFIX = "enc:v1:"
 
 
 def hash_password(password: str) -> str:
@@ -32,6 +36,39 @@ def verify_password(password: str, password_hash: str) -> bool:
         return _password_hasher.verify(password_hash, password)
     except VerifyMismatchError:
         return False
+
+
+def verify_dummy_password(password: str) -> None:
+    """Run constant-cost Argon2id check on missing users to reduce login timing side channels."""
+    verify_password(password, _DUMMY_ARGON2_HASH)
+
+
+def _derive_fernet(secret_material: str) -> Fernet:
+    digest = hashlib.sha256(f"nexora-mfa-v1:{secret_material}".encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def encrypt_mfa_secret(plaintext_secret: str) -> str:
+    """Encrypt TOTP secret at rest using AES-128-CBC + HMAC-SHA256 (Fernet)."""
+    settings = get_settings()
+    key_material = settings.mfa_encryption_key or settings.jwt_secret_key
+    token = _derive_fernet(key_material).encrypt(plaintext_secret.encode("utf-8")).decode("utf-8")
+    return f"{_MFA_ENC_PREFIX}{token}"
+
+
+def decrypt_mfa_secret(stored_secret: str) -> str:
+    """Decrypt TOTP secret supporting primary key and previous rotation key."""
+    if not stored_secret.startswith(_MFA_ENC_PREFIX):
+        return stored_secret
+    settings = get_settings()
+    token_str = stored_secret[len(_MFA_ENC_PREFIX) :]
+    fernets = [_derive_fernet(settings.mfa_encryption_key or settings.jwt_secret_key)]
+    if settings.mfa_previous_encryption_key:
+        fernets.append(_derive_fernet(settings.mfa_previous_encryption_key))
+    try:
+        return MultiFernet(fernets).decrypt(token_str.encode("utf-8")).decode("utf-8")
+    except InvalidToken as exc:
+        raise AuthenticationError("MFA_DECRYPT_FAILED", "Stored MFA credential cannot be decrypted.") from exc
 
 
 def hash_token(token: str) -> str:

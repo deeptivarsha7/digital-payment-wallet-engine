@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     UniqueConstraint,
@@ -38,6 +39,7 @@ class LedgerAccount(Base):
             "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
             name="chk_ledger_acct_currency_supported",
         ),
+        UniqueConstraint("id", "currency", name="uq_ledger_account_id_currency"),
         UniqueConstraint("wallet_id", "account_type", name="uq_ledger_account_wallet_type"),
         Index("idx_ledger_accounts_system", "is_system", "account_type", "currency"),
     )
@@ -68,6 +70,12 @@ class WalletBalance(Base):
         CheckConstraint(
             "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
             name="chk_wallet_bal_currency_supported",
+        ),
+        ForeignKeyConstraint(
+            ["account_id", "currency"],
+            ["ledger_accounts.id", "ledger_accounts.currency"],
+            name="fk_wb_account_currency",
+            ondelete="RESTRICT",
         ),
         Index("idx_wallet_balances_wallet", "wallet_id"),
     )

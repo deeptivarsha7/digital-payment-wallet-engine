@@ -2,7 +2,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.enums import (
@@ -24,6 +25,44 @@ from nexora.modules.provider_sim.service import _handle_funding_webhook, _handle
 from nexora.modules.reconciliation.models import ReconciliationDiscrepancy, ReconciliationRun
 
 
+async def _insert_open_discrepancy_if_absent(
+    session: AsyncSession,
+    *,
+    run_id: uuid.UUID,
+    provider_reference: str,
+    internal_transaction_id: uuid.UUID | None,
+    discrepancy_type: str,
+    provider_status: str | None,
+    internal_status: str | None,
+    provider_amount_minor: int | None,
+    internal_amount_minor: int | None,
+    currency: str,
+) -> None:
+    """Persist an OPEN discrepancy idempotently under concurrent reconciliation runs."""
+    stmt = (
+        pg_insert(ReconciliationDiscrepancy)
+        .values(
+            id=uuid.uuid4(),
+            run_id=run_id,
+            provider_reference=provider_reference,
+            internal_transaction_id=internal_transaction_id,
+            discrepancy_type=discrepancy_type,
+            provider_status=provider_status,
+            internal_status=internal_status,
+            provider_amount_minor=provider_amount_minor,
+            internal_amount_minor=internal_amount_minor,
+            currency=currency,
+            resolution_status=DiscrepancyResolutionStatus.OPEN.value,
+            created_at=datetime.now(UTC),
+        )
+        .on_conflict_do_nothing(
+            index_elements=["provider_reference", "discrepancy_type"],
+            index_where=text("resolution_status = 'OPEN'"),
+        )
+    )
+    await session.execute(stmt)
+
+
 async def run_reconciliation(
     session: AsyncSession,
     *,
@@ -33,7 +72,8 @@ async def run_reconciliation(
 ) -> dict[str, Any]:
     """
     Compare external provider records against internal ledger transactions using keyset
-    pagination and optional time-windowing, then verify internal ledger & projection invariants.
+    pagination, SQL anti-join missing-provider detection, and optional time-windowing,
+    then verify internal ledger & projection invariants.
     """
     run = ReconciliationRun(
         triggered_by_user_id=triggered_by_user_id,
@@ -51,7 +91,6 @@ async def run_reconciliation(
     status_mismatch = 0
 
     # Keyset-paginated scan of ProviderTransaction -> indexed bulk lookup of LedgerTransaction & OPEN discrepancies
-    seen_provider_refs: set[str] = set()
     last_created_at: datetime | None = None
     last_id: uuid.UUID | None = None
 
@@ -77,7 +116,6 @@ async def run_reconciliation(
         last_created_at = batch_ptxs[-1].created_at
         last_id = batch_ptxs[-1].id
         batch_refs = [ptx.provider_reference for ptx in batch_ptxs]
-        seen_provider_refs.update(batch_refs)
 
         itx_res = await session.execute(
             select(LedgerTransaction).where(LedgerTransaction.external_reference.in_(batch_refs))
@@ -102,18 +140,17 @@ async def run_reconciliation(
                 dtype = DiscrepancyType.MISSING_INTERNAL.value
                 if (ptx.provider_reference, dtype) not in open_pairs:
                     open_pairs.add((ptx.provider_reference, dtype))
-                    session.add(
-                        ReconciliationDiscrepancy(
-                            run_id=run.id,
-                            provider_reference=ptx.provider_reference,
-                            internal_transaction_id=None,
-                            discrepancy_type=dtype,
-                            provider_status=ptx.status,
-                            internal_status=None,
-                            provider_amount_minor=ptx.amount_minor,
-                            internal_amount_minor=None,
-                            currency=ptx.currency,
-                        )
+                    await _insert_open_discrepancy_if_absent(
+                        session,
+                        run_id=run.id,
+                        provider_reference=ptx.provider_reference,
+                        internal_transaction_id=None,
+                        discrepancy_type=dtype,
+                        provider_status=ptx.status,
+                        internal_status=None,
+                        provider_amount_minor=ptx.amount_minor,
+                        internal_amount_minor=None,
+                        currency=ptx.currency,
                     )
                 continue
 
@@ -122,18 +159,17 @@ async def run_reconciliation(
                 dtype = DiscrepancyType.AMOUNT_MISMATCH.value
                 if (ptx.provider_reference, dtype) not in open_pairs:
                     open_pairs.add((ptx.provider_reference, dtype))
-                    session.add(
-                        ReconciliationDiscrepancy(
-                            run_id=run.id,
-                            provider_reference=ptx.provider_reference,
-                            internal_transaction_id=itx.id,
-                            discrepancy_type=dtype,
-                            provider_status=ptx.status,
-                            internal_status=itx.status,
-                            provider_amount_minor=ptx.amount_minor,
-                            internal_amount_minor=itx.amount_minor,
-                            currency=ptx.currency,
-                        )
+                    await _insert_open_discrepancy_if_absent(
+                        session,
+                        run_id=run.id,
+                        provider_reference=ptx.provider_reference,
+                        internal_transaction_id=itx.id,
+                        discrepancy_type=dtype,
+                        provider_status=ptx.status,
+                        internal_status=itx.status,
+                        provider_amount_minor=ptx.amount_minor,
+                        internal_amount_minor=itx.amount_minor,
+                        currency=ptx.currency,
                     )
                 continue
 
@@ -155,24 +191,23 @@ async def run_reconciliation(
                 dtype = DiscrepancyType.STATUS_MISMATCH.value
                 if (ptx.provider_reference, dtype) not in open_pairs:
                     open_pairs.add((ptx.provider_reference, dtype))
-                    session.add(
-                        ReconciliationDiscrepancy(
-                            run_id=run.id,
-                            provider_reference=ptx.provider_reference,
-                            internal_transaction_id=itx.id,
-                            discrepancy_type=dtype,
-                            provider_status=ptx.status,
-                            internal_status=itx.status,
-                            provider_amount_minor=ptx.amount_minor,
-                            internal_amount_minor=itx.amount_minor,
-                            currency=ptx.currency,
-                        )
+                    await _insert_open_discrepancy_if_absent(
+                        session,
+                        run_id=run.id,
+                        provider_reference=ptx.provider_reference,
+                        internal_transaction_id=itx.id,
+                        discrepancy_type=dtype,
+                        provider_status=ptx.status,
+                        internal_status=itx.status,
+                        provider_amount_minor=ptx.amount_minor,
+                        internal_amount_minor=itx.amount_minor,
+                        currency=ptx.currency,
                     )
                 continue
 
             matched += 1
 
-    # Keyset-paginated scan of internal external-ref transactions to detect missing provider records
+    # Keyset-paginated SQL anti-join scan of internal external-ref transactions lacking a provider record
     itx_last_created: datetime | None = None
     itx_last_id: uuid.UUID | None = None
     while True:
@@ -181,6 +216,9 @@ async def run_reconciliation(
                 [TransactionType.FUNDING.value, TransactionType.WITHDRAWAL.value]
             ),
             LedgerTransaction.external_reference.is_not(None),
+            ~exists().where(
+                ProviderTransaction.provider_reference == LedgerTransaction.external_reference
+            ),
         )
         if since_cutoff is not None:
             itx_stmt = itx_stmt.where(LedgerTransaction.created_at >= since_cutoff)
@@ -201,22 +239,7 @@ async def run_reconciliation(
 
         itx_last_created = batch_itxs[-1].created_at
         itx_last_id = batch_itxs[-1].id
-        candidate_refs = [tx.external_reference for tx in batch_itxs if tx.external_reference and tx.external_reference not in seen_provider_refs]
-        if not candidate_refs:
-            continue
-
-        ptx_found_refs = set(
-            (
-                await session.execute(
-                    select(ProviderTransaction.provider_reference).where(
-                        ProviderTransaction.provider_reference.in_(candidate_refs)
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        missing_refs = [r for r in candidate_refs if r not in ptx_found_refs]
+        missing_refs = [tx.external_reference for tx in batch_itxs if tx.external_reference]
         if missing_refs:
             open_missing = set(
                 (
@@ -233,23 +256,22 @@ async def run_reconciliation(
             )
             for itx in batch_itxs:
                 ref = itx.external_reference
-                if ref and ref in missing_refs:
+                if ref:
                     total_checked += 1
                     unmatched += 1
                     if ref not in open_missing:
                         open_missing.add(ref)
-                        session.add(
-                            ReconciliationDiscrepancy(
-                                run_id=run.id,
-                                provider_reference=ref,
-                                internal_transaction_id=itx.id,
-                                discrepancy_type=DiscrepancyType.MISSING_PROVIDER.value,
-                                provider_status=None,
-                                internal_status=itx.status,
-                                provider_amount_minor=None,
-                                internal_amount_minor=itx.amount_minor,
-                                currency=itx.currency,
-                            )
+                        await _insert_open_discrepancy_if_absent(
+                            session,
+                            run_id=run.id,
+                            provider_reference=ref,
+                            internal_transaction_id=itx.id,
+                            discrepancy_type=DiscrepancyType.MISSING_PROVIDER.value,
+                            provider_status=None,
+                            internal_status=itx.status,
+                            provider_amount_minor=None,
+                            internal_amount_minor=itx.amount_minor,
+                            currency=itx.currency,
                         )
 
     # Internal accounting integrity checks: per-currency sums, unbalanced transactions,
@@ -477,7 +499,12 @@ async def recover_stuck_unknown_transactions(
         if ptx is None or ptx.status not in ("SUCCEEDED", "FAILED"):
             still_pending += 1
             continue
-        if ptx.amount_minor != tx.amount_minor or ptx.currency != tx.currency:
+        if (
+            ptx.operation_type != tx.tx_type
+            or (ptx.internal_transaction_id is not None and ptx.internal_transaction_id != tx.id)
+            or ptx.amount_minor != tx.amount_minor
+            or ptx.currency != tx.currency
+        ):
             still_pending += 1
             continue
         if tx.tx_type == TransactionType.FUNDING.value:

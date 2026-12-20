@@ -63,7 +63,10 @@ async def raise_dispute(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    tx = await db.get(LedgerTransaction, body.transaction_id)
+    tx_res = await db.execute(
+        select(LedgerTransaction).where(LedgerTransaction.id == body.transaction_id).with_for_update()
+    )
+    tx = tx_res.scalar_one_or_none()
     if tx is None:
         raise NotFoundError("TRANSACTION_NOT_FOUND", "Transaction not found.")
 
