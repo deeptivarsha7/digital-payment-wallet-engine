@@ -5,10 +5,12 @@ from datetime import UTC, datetime
 
 from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
 
 from nexora.core.database import get_session_factory
 from nexora.core.enums import UserRole, UserStatus
 from nexora.core.exceptions import AuthenticationError, AuthorizationError
+from nexora.core.rate_limit import get_client_ip
 from nexora.core.security import decode_access_token
 from nexora.modules.auth.models import UserSession
 from nexora.modules.user.models import User
@@ -39,17 +41,23 @@ async def get_current_auth(
 
     factory = get_session_factory()
     async with factory() as db:
-        user = await db.get(User, user_id)
-        if user is None:
-            raise AuthenticationError("USER_NOT_FOUND", "Authenticated user no longer exists.")
+        row = (
+            await db.execute(
+                select(User, UserSession)
+                .join(UserSession, UserSession.user_id == User.id)
+                .where(User.id == user_id, UserSession.id == session_id)
+            )
+        ).one_or_none()
+        if row is None:
+            raise AuthenticationError("SESSION_REVOKED", "Authenticated user or session no longer exists.")
+        user, sess = row
         if user.status == UserStatus.SUSPENDED.value:
             raise AuthorizationError("ACCOUNT_SUSPENDED", "Your account has been suspended.")
         if user.status == UserStatus.LOCKED.value:
             raise AuthorizationError("ACCOUNT_LOCKED", "Your account is temporarily locked.")
 
-        sess = await db.get(UserSession, session_id)
         now = datetime.now(UTC)
-        if sess is None or sess.is_revoked or sess.user_id != user.id or sess.expires_at <= now:
+        if sess.is_revoked or sess.user_id != user.id or sess.expires_at <= now:
             raise AuthenticationError("SESSION_REVOKED", "Session has been revoked or expired.")
         # Detach cleanly before returning connection to pool
         db.expunge(user)
@@ -65,7 +73,7 @@ async def get_current_auth(
             )
         step_up_ok = True
 
-    ip_addr = request.client.host if request.client else None
+    ip_addr = get_client_ip(request)
     return AuthContext(
         user=user,
         session=sess,

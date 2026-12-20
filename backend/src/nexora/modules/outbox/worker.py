@@ -2,13 +2,14 @@ import asyncio
 import json
 import logging
 import random
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy import event as sa_event
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +27,7 @@ from nexora.modules.notification.router import ws_hub
 from nexora.modules.outbox.models import OutboxEvent, ProcessedEvent
 
 logger = logging.getLogger("nexora.outbox")
+_LAST_OUTBOX_PURGE_MONO = 0.0
 
 
 @dataclass(frozen=True)
@@ -477,12 +479,44 @@ async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> d
     for uid_str, ws_payload in pending_ws_pushes:
         await ws_hub.push_to_user(uid_str, ws_payload)
 
+    global _LAST_OUTBOX_PURGE_MONO
+    mono_now = time.monotonic()
+    if mono_now - _LAST_OUTBOX_PURGE_MONO >= 3600.0:
+        _LAST_OUTBOX_PURGE_MONO = mono_now
+        with suppress(Exception):
+            await purge_expired_outbox_records()
+
     return {
         "published": published_count,
         "retried": failed_count,
         "poisoned": poison_count,
         "recovered_leases": recovered_leases,
     }
+
+
+async def purge_expired_outbox_records(*, retention_days: int = 30) -> int:
+    """Purge old published outbox events and processed consumer dedup rows."""
+    factory = get_session_factory()
+    cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+    async with factory() as session:
+        res1 = cast(
+            CursorResult[Any],
+            await session.execute(
+                delete(OutboxEvent).where(
+                    OutboxEvent.status == OutboxStatus.PUBLISHED.value,
+                    OutboxEvent.published_at.is_not(None),
+                    OutboxEvent.published_at < cutoff,
+                )
+            ),
+        )
+        res2 = cast(
+            CursorResult[Any],
+            await session.execute(
+                delete(ProcessedEvent).where(ProcessedEvent.processed_at < cutoff)
+            ),
+        )
+        await session.commit()
+        return int(res1.rowcount or 0) + int(res2.rowcount or 0)
 
 
 KAFKA_EVENT_TOPICS = (
@@ -521,15 +555,32 @@ async def run_kafka_consumer_loop() -> None:
             await consumer.start()
             attempt = 0
             async for msg in consumer:
-                data = json.loads(msg.value.decode("utf-8"))
-                event_id = uuid.UUID(str(data["event_id"]))
+                try:
+                    raw = msg.value.decode("utf-8") if msg.value is not None else ""
+                    data = json.loads(raw)
+                    event_id = uuid.UUID(str(data["event_id"]))
+                    event_type = str(data["event_type"])
+                    payload = data.get("payload", {})
+                    if not isinstance(payload, dict):
+                        raise ValueError("Kafka payload must be a JSON object")
+                except (UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
+                    logger.error(
+                        "Skipping malformed Kafka event on topic=%s partition=%s offset=%s: %s",
+                        getattr(msg, "topic", "-"),
+                        getattr(msg, "partition", "-"),
+                        getattr(msg, "offset", "-"),
+                        exc,
+                    )
+                    await consumer.commit()
+                    continue
+
                 pending_ws: list[tuple[str, dict[str, Any]]] = []
                 async with factory() as session:
                     await handle_event_idempotently(
                         session,
                         event_id=event_id,
-                        event_type=str(data["event_type"]),
-                        payload=data.get("payload", {}),
+                        event_type=event_type,
+                        payload=payload,
                         pending_ws_out=pending_ws,
                     )
                     await session.commit()

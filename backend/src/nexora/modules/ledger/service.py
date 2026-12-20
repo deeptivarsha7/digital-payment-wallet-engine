@@ -44,8 +44,8 @@ SYSTEM_ACCOUNT_TYPES: tuple[LedgerAccountType, ...] = (
 
 
 def generate_reference(prefix: str = "TXN") -> str:
-    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
-    rand = secrets.token_hex(4).upper()
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")[:-3]
+    rand = secrets.token_hex(6).upper()
     return f"{prefix}-{stamp}-{rand}"
 
 
@@ -338,7 +338,7 @@ async def post_double_entry_transaction(
         .join(LedgerAccount, LedgerAccount.id == WalletBalance.account_id)
         .where(WalletBalance.account_id.in_(sorted_account_ids))
         .order_by(WalletBalance.account_id.asc())
-        .with_for_update()
+        .with_for_update(of=WalletBalance)
     )
     locked_map: dict[uuid.UUID, tuple[WalletBalance, LedgerAccount]] = {
         bal.account_id: (bal, acct) for bal, acct in locked_rows_res.all()

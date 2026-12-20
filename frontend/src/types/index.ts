@@ -13,6 +13,7 @@ export interface UserProfile {
   pay_handle?: string | null;
   full_name: string;
   role: UserRole;
+  kyc_tier?: string;
   status: string;
   email_verified: boolean;
   phone_verified: boolean;
@@ -42,6 +43,7 @@ export interface Wallet {
   is_default: boolean;
   status: "ACTIVE" | "FROZEN" | "SUSPENDED" | "CLOSED";
   frozen_reason?: string | null;
+  frozen_by?: "OWNER" | "ADMIN" | "SYSTEM" | null;
   available_balance_minor: number;
   held_balance_minor: number;
   total_balance_minor: number;

@@ -179,7 +179,8 @@ async def create_bill_split(
     if custom_mode:
         shares = []
         for p in body.participants:
-            assert p.amount_minor is not None
+            if p.amount_minor is None:
+                raise ValidationError("AMOUNT_REQUIRED", "Custom split participants require amount_minor.")
             shares.append(validate_positive_minor(p.amount_minor))
     else:
         if body.total_amount_minor is None:
@@ -273,7 +274,8 @@ async def accept_payment_request(
         raise ConflictError("PAYMENT_REQUEST_EXPIRED", "Payment request has expired.")
 
     payer = await db.get(User, auth.user.id)
-    assert payer is not None
+    if payer is None:
+        raise AuthorizationError("USER_NOT_FOUND", "Authenticated user not found.")
     key = idempotency_key or f"payreq-accept-{pr.id}"
     _, transfer_payload = await execute_p2p_transfer(
         db,

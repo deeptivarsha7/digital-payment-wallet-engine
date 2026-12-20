@@ -31,6 +31,10 @@ class Wallet(Base):
             "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
             name="chk_wallets_currency_supported",
         ),
+        CheckConstraint(
+            "frozen_by IS NULL OR frozen_by IN ('OWNER','ADMIN','SYSTEM')",
+            name="chk_wallets_frozen_by",
+        ),
         UniqueConstraint("user_id", "currency", "label", name="uq_wallet_user_currency_label"),
         Index("idx_wallet_user", "user_id"),
     )
@@ -45,6 +49,7 @@ class Wallet(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default=WalletStatus.ACTIVE.value)
     frozen_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    frozen_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow

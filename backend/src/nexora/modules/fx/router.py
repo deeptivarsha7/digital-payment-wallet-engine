@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db, get_session_factory, run_with_deadlock_retry
+from nexora.core.exceptions import AuthorizationError
 from nexora.core.money import format_minor, validate_currency
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
@@ -70,7 +71,8 @@ async def convert_currency(
         async with factory() as session:
             try:
                 user = await session.get(User, auth.user.id)
-                assert user is not None
+                if user is None:
+                    raise AuthorizationError("USER_NOT_FOUND", "Authenticated user not found.")
                 status_code, payload = await execute_fx_conversion(
                     session,
                     user=user,

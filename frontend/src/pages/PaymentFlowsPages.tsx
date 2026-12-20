@@ -329,7 +329,9 @@ export const SendMoneyPage: React.FC = () => {
   const [recipientEmail, setRecipientEmail] = useState(() => searchParams.get("to") || "");
   const [verifiedRecipientName, setVerifiedRecipientName] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [suggestions, setSuggestions] = useState<Array<{ id: string; full_name: string; email: string; pay_handle?: string | null; masked_phone?: string }>>([]);
+  const [suggestions, setSuggestions] = useState<
+    Array<{ id: string; full_name: string; pay_handle?: string | null; masked_email?: string; masked_phone?: string }>
+  >([]);
   const [walletId, setWalletId] = useState("");
   const [amount, setAmount] = useState(() => searchParams.get("am") || "1500");
   const [description, setDescription] = useState(() => searchParams.get("note") || "Rent contribution");
@@ -351,7 +353,7 @@ export const SendMoneyPage: React.FC = () => {
     const urlAm = searchParams.get("am");
     if (urlTo) {
       setRecipientEmail(urlTo);
-      apiRequest<{ items: Array<{ id: string; full_name: string; email: string; pay_handle?: string | null }> }>(
+      apiRequest<{ items: Array<{ id: string; full_name: string; pay_handle?: string | null; masked_email?: string }> }>(
         `/users/lookup?q=${encodeURIComponent(urlTo)}`
       )
         .then((r) => {
@@ -408,7 +410,9 @@ export const SendMoneyPage: React.FC = () => {
       return;
     }
     try {
-      const res = await apiRequest<{ items: Array<{ id: string; full_name: string; email: string; pay_handle?: string | null; masked_phone?: string }> }>(
+      const res = await apiRequest<{
+        items: Array<{ id: string; full_name: string; pay_handle?: string | null; masked_email?: string; masked_phone?: string }>;
+      }>(
         `/users/lookup?q=${encodeURIComponent(q)}`
       );
       setSuggestions(res.items);
@@ -425,10 +429,13 @@ export const SendMoneyPage: React.FC = () => {
     try {
       const minor = parseMajorToMinorStrict(amount, selectedWallet.currency);
       const rawTarget = recipientEmail.trim();
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawTarget);
       const bodyPayload =
-        rawTarget.includes("@") && rawTarget.includes(".") && !rawTarget.startsWith("@")
-          ? { recipient_email: rawTarget }
-          : { recipient_identifier: rawTarget };
+        isUuid
+          ? { recipient_id: rawTarget }
+          : rawTarget.includes("@") && rawTarget.includes(".") && !rawTarget.startsWith("@")
+            ? { recipient_email: rawTarget }
+            : { recipient_identifier: rawTarget };
 
       const res = await apiRequest<Record<string, unknown>>("/transfers", {
         method: "POST",
@@ -531,12 +538,15 @@ export const SendMoneyPage: React.FC = () => {
                     className="btn btn-secondary"
                     style={{ padding: "5px 10px", fontSize: 12 }}
                     onClick={() => {
-                      setRecipientEmail(u.email);
+                      setRecipientEmail(u.pay_handle ? `@${u.pay_handle}` : u.id);
                       setVerifiedRecipientName(u.full_name);
                       setSuggestions([]);
                     }}
                   >
-                    {u.full_name} {u.pay_handle ? `(@${u.pay_handle})` : `(${u.email})`}
+                    {u.full_name}{" "}
+                    {u.pay_handle
+                      ? `(@${u.pay_handle})`
+                      : `(${u.masked_email || u.masked_phone || u.id.slice(0, 8)})`}
                   </button>
                 ))}
               </div>

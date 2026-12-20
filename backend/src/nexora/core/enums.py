@@ -312,3 +312,22 @@ class SpendingCategory(StrEnum):
     FX_EXCHANGE = "FX_EXCHANGE"
     REFUND = "REFUND"
     OTHER = "OTHER"
+
+
+class KycTier(StrEnum):
+    BASIC = "BASIC"
+    VERIFIED = "VERIFIED"
+    FULL = "FULL"
+
+
+class WalletFrozenBy(StrEnum):
+    OWNER = "OWNER"
+    ADMIN = "ADMIN"
+    SYSTEM = "SYSTEM"
+
+
+class AdminApprovalStatus(StrEnum):
+    PENDING = "PENDING"
+    EXECUTED = "EXECUTED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"

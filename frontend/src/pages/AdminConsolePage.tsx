@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { CheckCircle2, Play, RefreshCw, RotateCcw, ShieldAlert, Trash2 } from "lucide-react";
 import { AppLayout } from "../components/Layout";
 import { StatusBadge } from "../components/StatusBadge";
+import { StepUpModal } from "../components/StepUpModal";
 import { apiRequest, ApiError } from "../services/api";
 
 type AdminTab =
@@ -13,6 +14,7 @@ type AdminTab =
   | "risk"
   | "disputes"
   | "reconciliation"
+  | "approvals"
   | "outbox"
   | "audit";
 
@@ -35,17 +37,45 @@ export const AdminConsolePage: React.FC = () => {
   }>({ provider_transactions: [], webhook_events: [] });
   const [outboxEvents, setOutboxEvents] = useState<Array<Record<string, unknown>>>([]);
   const [outageSim, setOutageSim] = useState(false);
+  const [approvals, setApprovals] = useState<Array<Record<string, unknown>>>([]);
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
   const [reverseTargetId, setReverseTargetId] = useState<string | null>(null);
   const [reverseReason, setReverseReason] = useState("Admin full transaction reversal");
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [stepUpOpen, setStepUpOpen] = useState(false);
+  const [stepUpReasons, setStepUpReasons] = useState<string[]>([]);
+  const pendingAdminActionRef = useRef<((token: string) => Promise<void>) | null>(null);
+
+  const runSteppedAdminAction = async (
+    action: (stepUpToken?: string) => Promise<void>,
+    fallbackMessage: string,
+    stepUpToken?: string
+  ) => {
+    setErr(null);
+    setMsg(null);
+    try {
+      await action(stepUpToken);
+      loadAll();
+    } catch (e2) {
+      if (e2 instanceof ApiError && e2.status === 428) {
+        pendingAdminActionRef.current = async (tok: string) => {
+          await runSteppedAdminAction(action, fallbackMessage, tok);
+        };
+        const detailReasons = e2.details?.reason_codes as string[] | undefined;
+        setStepUpReasons(detailReasons && detailReasons.length > 0 ? detailReasons : [e2.code || "ADMIN_STEP_UP_REQUIRED"]);
+        setStepUpOpen(true);
+        return;
+      }
+      setErr(e2 instanceof ApiError ? e2.message : fallbackMessage);
+    }
+  };
 
   const loadAll = async () => {
     try {
       const userUrl = userSearch.trim() ? `/admin/users?q=${encodeURIComponent(userSearch.trim())}` : "/admin/users";
       const txUrl = txFilterStatus ? `/admin/transactions?status=${txFilterStatus}&limit=80` : "/admin/transactions?limit=80";
-      const [ov, us, tx, mc, rk, dp, rf, rr, dc, pr, ob, au] = await Promise.all([
+      const [ov, us, tx, mc, rk, dp, rf, rr, dc, pr, ob, ap, au] = await Promise.all([
         apiRequest<Record<string, unknown>>("/admin/overview"),
         apiRequest<{ items: Array<Record<string, unknown>> }>(userUrl),
         apiRequest<{ items: Array<Record<string, unknown>> }>(txUrl),
@@ -58,8 +88,12 @@ export const AdminConsolePage: React.FC = () => {
         apiRequest<{
           provider_transactions: Array<Record<string, unknown>>;
           webhook_events: Array<Record<string, unknown>>;
-        }>("/admin/provider-simulator/records"),
+        }>("/admin/provider-simulator/records").catch(() => ({
+          provider_transactions: [],
+          webhook_events: [],
+        })),
         apiRequest<{ simulate_kafka_outage: boolean; items: Array<Record<string, unknown>> }>("/admin/outbox"),
+        apiRequest<{ items: Array<Record<string, unknown>> }>("/admin/approvals").catch(() => ({ items: [] })),
         apiRequest<{ items: Array<Record<string, unknown>> }>("/admin/audit-logs?limit=60"),
       ]);
       setOverview(ov);
@@ -74,6 +108,7 @@ export const AdminConsolePage: React.FC = () => {
       setProviderRecords(pr);
       setOutboxEvents(ob.items);
       setOutageSim(ob.simulate_kafka_outage);
+      setApprovals(ap.items);
       setAuditLogs(au.items);
     } catch (e2) {
       setErr(e2 instanceof ApiError ? e2.message : "Failed to load admin telemetry.");
@@ -84,123 +119,111 @@ export const AdminConsolePage: React.FC = () => {
     loadAll();
   }, [txFilterStatus]);
 
-  const setWalletStatus = async (walletId: string, status: string) => {
-    setErr(null);
-    try {
+  const setWalletStatus = (walletId: string, status: string) =>
+    runSteppedAdminAction(async (stepUpToken) => {
       await apiRequest(`/admin/wallets/${walletId}/status`, {
         method: "POST",
+        stepUpToken,
         body: { status, reason: `Admin set wallet status to ${status}` },
       });
       setMsg(`Wallet status updated to ${status} and audited.`);
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Failed to update wallet.");
-    }
-  };
+    }, "Failed to update wallet.");
 
-  const setUserRole = async (userId: string, role: string) => {
-    setErr(null);
-    try {
+  const setUserRole = (userId: string, role: string) =>
+    runSteppedAdminAction(async (stepUpToken) => {
       await apiRequest(`/admin/users/${userId}/role`, {
         method: "POST",
+        stepUpToken,
         body: { role, reason: `Admin updated role to ${role}` },
       });
       setMsg(`Updated user role to ${role}.`);
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Role update failed.");
-    }
-  };
+    }, "Role update failed.");
 
-  const setMerchantStatus = async (merchantId: string, status: string) => {
-    setErr(null);
-    try {
+  const setUserKyc = (userId: string, kycTier: string) =>
+    runSteppedAdminAction(async (stepUpToken) => {
+      await apiRequest(`/admin/users/${userId}/kyc`, {
+        method: "POST",
+        stepUpToken,
+        body: { kyc_tier: kycTier, reason: `Admin verified KYC tier ${kycTier}` },
+      });
+      setMsg(`Updated user KYC tier to ${kycTier}.`);
+    }, "KYC update failed.");
+
+  const setMerchantStatus = (merchantId: string, status: string) =>
+    runSteppedAdminAction(async (stepUpToken) => {
       await apiRequest(`/admin/merchants/${merchantId}/status`, {
         method: "POST",
+        stepUpToken,
         body: { status, reason: `Admin set merchant status to ${status}` },
       });
       setMsg(`Merchant status set to ${status}.`);
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Merchant update failed.");
-    }
-  };
+    }, "Merchant update failed.");
 
-  const triggerRecon = async () => {
-    setErr(null);
-    try {
-      const res = await apiRequest<Record<string, unknown>>("/admin/reconciliation/run", { method: "POST" });
+  const triggerRecon = () =>
+    runSteppedAdminAction(async (stepUpToken) => {
+      const res = await apiRequest<Record<string, unknown>>("/admin/reconciliation/run", {
+        method: "POST",
+        stepUpToken,
+      });
       setMsg(
         `Reconciliation checked ${String(res.total_checked)} records (Open discrepancies: ${String(res.open_discrepancies)}).`
       );
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Reconciliation failed.");
-    }
-  };
+    }, "Reconciliation failed.");
 
-  const recoverDiscrepancy = async (id: string, action: "RECOVER" | "IGNORE" | "ESCALATE") => {
-    setErr(null);
-    try {
+  const recoverDiscrepancy = (id: string, action: "RECOVER" | "IGNORE" | "ESCALATE") =>
+    runSteppedAdminAction(async (stepUpToken) => {
       const res = await apiRequest<Record<string, unknown>>(`/admin/reconciliation/discrepancies/${id}/resolve`, {
         method: "POST",
+        stepUpToken,
         body: { action, note: `Admin controlled ${action} from Reconciliation Console` },
       });
       setMsg(`Discrepancy resolved: ${String(res.resolution_status)}`);
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Recovery failed.");
-    }
-  };
+    }, "Recovery failed.");
 
-  const resolveDispute = async (id: string, resolution: "UNDER_REVIEW" | "RESOLVED_REFUNDED" | "RESOLVED_REJECTED") => {
-    setErr(null);
-    try {
+  const resolveDispute = (id: string, resolution: "UNDER_REVIEW" | "RESOLVED_REFUNDED" | "RESOLVED_REJECTED") =>
+    runSteppedAdminAction(async (stepUpToken) => {
       await apiRequest(`/admin/disputes/${id}/resolve`, {
         method: "POST",
+        stepUpToken,
         body: { resolution, resolution_note: `Admin resolution: ${resolution}` },
       });
       setMsg(`Dispute marked ${resolution}.`);
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Dispute resolution failed.");
-    }
-  };
+    }, "Dispute resolution failed.");
 
-  const reverseTransaction = async (txId: string) => {
-    setErr(null);
-    setMsg(null);
-    try {
+  const reverseTransaction = (txId: string) =>
+    runSteppedAdminAction(async (stepUpToken) => {
       const reason = reverseReason.trim() || "Admin full transaction reversal";
       const res = await apiRequest<{ refund_reference: string; amount_formatted: string }>(
         `/admin/transactions/${txId}/reverse`,
         {
           method: "POST",
+          stepUpToken,
           idempotencyKey: `admin-rev-${txId}-${Date.now()}`,
           body: { reason },
         }
       );
       setMsg(`Transaction reversed atomically via compensating entry ${res.refund_reference} (${res.amount_formatted}).`);
       setReverseTargetId(null);
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Reversal failed.");
-    }
-  };
+    }, "Reversal failed.");
 
-  const purgeExpiredIdempotency = async () => {
-    setErr(null);
-    setMsg(null);
-    try {
+  const decideApproval = (approvalId: string, decision: "APPROVE" | "REJECT") =>
+    runSteppedAdminAction(async (stepUpToken) => {
+      const res = await apiRequest<{ status: string }>(`/admin/approvals/${approvalId}/decide`, {
+        method: "POST",
+        stepUpToken,
+        body: { decision, note: `Checker decision ${decision} via Admin Console` },
+      });
+      setMsg(`Approval request ${res.status}.`);
+    }, "Maker-Checker decision failed.");
+
+  const purgeExpiredIdempotency = () =>
+    runSteppedAdminAction(async (stepUpToken) => {
       const res = await apiRequest<{ purged_count: number }>("/admin/maintenance/purge-idempotency", {
         method: "POST",
+        stepUpToken,
       });
       setMsg(`Maintenance cleanup removed ${res.purged_count} expired idempotency record(s).`);
-      loadAll();
-    } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Idempotency cleanup failed.");
-    }
-  };
+    }, "Idempotency cleanup failed.");
 
   const globalIntegrity = overview?.global_ledger_integrity as
     | { total_debits_minor: number; total_credits_minor: number; is_zero_sum_balanced: boolean }
@@ -224,6 +247,7 @@ export const AdminConsolePage: React.FC = () => {
             ["risk", "Risk Engine"],
             ["disputes", "Disputes & Refunds"],
             ["reconciliation", "Reconciliation & Webhooks"],
+            ["approvals", "Maker-Checker Approvals"],
             ["outbox", "Outbox & Kafka"],
             ["audit", "Audit Logs"],
           ] as Array<[AdminTab, string]>
@@ -329,7 +353,7 @@ export const AdminConsolePage: React.FC = () => {
                         <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 6 }}>{String(u.email)}</div>
                         <select
                           className="select"
-                          style={{ width: 170, padding: "4px 8px", fontSize: 12 }}
+                          style={{ width: 170, padding: "4px 8px", fontSize: 12, marginBottom: 6 }}
                           value={String(u.role)}
                           onChange={(e) => setUserRole(String(u.id), e.target.value)}
                         >
@@ -339,6 +363,16 @@ export const AdminConsolePage: React.FC = () => {
                           <option value="FINANCE_OPERATOR">FINANCE_OPERATOR</option>
                           <option value="ADMIN">ADMIN</option>
                           <option value="SUPER_ADMIN">SUPER_ADMIN</option>
+                        </select>
+                        <select
+                          className="select"
+                          style={{ width: 170, padding: "4px 8px", fontSize: 12 }}
+                          value={String(u.kyc_tier || "BASIC")}
+                          onChange={(e) => setUserKyc(String(u.id), e.target.value)}
+                        >
+                          <option value="BASIC">KYC: BASIC</option>
+                          <option value="VERIFIED">KYC: VERIFIED</option>
+                          <option value="FULL">KYC: FULL</option>
                         </select>
                       </td>
                       <td>
@@ -810,6 +844,61 @@ export const AdminConsolePage: React.FC = () => {
         </div>
       )}
 
+      {tab === "approvals" && (
+        <div className="card">
+          <h3 style={{ margin: "0 0 12px" }}>Dual-Control Maker-Checker Queue</h3>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Reason</th>
+                  <th>Status</th>
+                  <th>Maker</th>
+                  <th>Decision</th>
+                </tr>
+              </thead>
+              <tbody>
+                {approvals.map((a) => (
+                  <tr key={String(a.id)}>
+                    <td className="mono" style={{ fontWeight: 600 }}>{String(a.action)}</td>
+                    <td className="mono" style={{ fontSize: 11.5 }}>
+                      {String(a.target_type)}:{String(a.target_id).slice(0, 8)}
+                    </td>
+                    <td>{String(a.reason)}</td>
+                    <td><StatusBadge status={String(a.status)} /></td>
+                    <td className="mono" style={{ fontSize: 11.5 }}>{String(a.requested_by_user_id).slice(0, 8)}</td>
+                    <td>
+                      {a.status === "PENDING" ? (
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            className="btn btn-primary"
+                            style={{ padding: "4px 10px", fontSize: 11.5 }}
+                            onClick={() => decideApproval(String(a.id), "APPROVE")}
+                          >
+                            Approve & Execute
+                          </button>
+                          <button
+                            className="btn btn-danger"
+                            style={{ padding: "4px 10px", fontSize: 11.5 }}
+                            onClick={() => decideApproval(String(a.id), "REJECT")}
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      ) : (
+                        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{String(a.decision_note || "-")}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {tab === "outbox" && (
         <div className="card">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
@@ -817,19 +906,27 @@ export const AdminConsolePage: React.FC = () => {
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 className={`btn ${outageSim ? "btn-danger" : "btn-amber"}`}
-                onClick={async () => {
-                  await apiRequest("/admin/outbox/simulate-outage", { method: "POST", body: { simulate_outage: !outageSim } });
-                  loadAll();
-                }}
+                onClick={() =>
+                  runSteppedAdminAction(async (stepUpToken) => {
+                    await apiRequest("/admin/outbox/simulate-outage", {
+                      method: "POST",
+                      stepUpToken,
+                      body: { simulate_outage: !outageSim },
+                    });
+                    setMsg("Updated Kafka outage simulation mode.");
+                  }, "Failed to toggle outage simulation.")
+                }
               >
                 {outageSim ? "Stop Kafka Outage Simulation" : "Simulate Kafka Outage"}
               </button>
               <button
                 className="btn btn-primary"
-                onClick={async () => {
-                  await apiRequest("/admin/outbox/flush", { method: "POST" });
-                  loadAll();
-                }}
+                onClick={() =>
+                  runSteppedAdminAction(async (stepUpToken) => {
+                    await apiRequest("/admin/outbox/flush", { method: "POST", stepUpToken });
+                    setMsg("Outbox batch flushed.");
+                  }, "Failed to flush outbox.")
+                }
               >
                 Flush Pending Outbox
               </button>
@@ -853,10 +950,12 @@ export const AdminConsolePage: React.FC = () => {
                         <button
                           className="btn btn-secondary"
                           style={{ padding: "3px 8px", fontSize: 11.5 }}
-                          onClick={async () => {
-                            await apiRequest(`/admin/outbox/${String(e.id)}/retry`, { method: "POST" });
-                            loadAll();
-                          }}
+                          onClick={() =>
+                            runSteppedAdminAction(async (stepUpToken) => {
+                              await apiRequest(`/admin/outbox/${String(e.id)}/retry`, { method: "POST", stepUpToken });
+                              setMsg("Retried outbox event.");
+                            }, "Failed to retry outbox event.")
+                          }
                         >
                           Retry Now
                         </button>
@@ -897,6 +996,22 @@ export const AdminConsolePage: React.FC = () => {
           </div>
         </div>
       )}
+      <StepUpModal
+        open={stepUpOpen}
+        reasonCodes={stepUpReasons}
+        onClose={() => {
+          setStepUpOpen(false);
+          pendingAdminActionRef.current = null;
+        }}
+        onVerified={async (token) => {
+          setStepUpOpen(false);
+          const fn = pendingAdminActionRef.current;
+          pendingAdminActionRef.current = null;
+          if (fn) {
+            await fn(token);
+          }
+        }}
+      />
     </AppLayout>
   );
 };

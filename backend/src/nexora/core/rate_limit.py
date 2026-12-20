@@ -1,9 +1,11 @@
 import asyncio
+import ipaddress
 import json
 import secrets
 import time
 from collections import defaultdict, deque
 
+from fastapi import Request
 from redis.asyncio import Redis
 
 from nexora.core.config import get_settings
@@ -65,6 +67,16 @@ class RateLimiter:
             await self._redis.aclose()
             self._redis = None
 
+    async def get_health_status(self) -> str:
+        """Public Redis health probe helper returning disabled | connected | degraded."""
+        if self._redis is None:
+            return "disabled"
+        try:
+            await self._redis.ping()
+            return "connected"
+        except Exception:
+            return "degraded"
+
     async def check_and_increment(
         self,
         key: str,
@@ -84,7 +96,7 @@ class RateLimiter:
             fail_closed
             and settings.redis_enabled
             and settings.rate_limit_fail_closed_auth
-            and settings.app_env.lower() == "production"
+            and settings.is_non_dev
         )
         if self._redis is not None:
             try:
@@ -214,6 +226,54 @@ class RateLimiter:
         if exp <= now:
             return None
         return data
+
+
+def _is_trusted_proxy(ip_str: str, trusted_cidrs: list[str]) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for cidr in trusted_cidrs:
+        try:
+            if addr in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def get_client_ip(request: Request) -> str:
+    """Resolve real client IP when behind a trusted reverse proxy (Nginx), preventing spoofed headers."""
+    peer = request.client.host if request.client and request.client.host else "unknown"
+    settings = get_settings()
+    if peer == "unknown" or not _is_trusted_proxy(peer, settings.trusted_proxy_cidrs):
+        return peer
+
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if not _is_trusted_proxy(hop, settings.trusted_proxy_cidrs):
+                try:
+                    ipaddress.ip_address(hop)
+                    return hop
+                except ValueError:
+                    break
+        if hops:
+            try:
+                ipaddress.ip_address(hops[0])
+                return hops[0]
+            except ValueError:
+                pass
+
+    x_real = request.headers.get("x-real-ip")
+    if x_real:
+        try:
+            ipaddress.ip_address(x_real.strip())
+            return x_real.strip()
+        except ValueError:
+            pass
+    return peer
 
 
 rate_limiter = RateLimiter()

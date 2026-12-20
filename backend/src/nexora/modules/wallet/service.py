@@ -2,15 +2,19 @@ import secrets
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.config import get_settings
 from nexora.core.enums import (
     ACCOUNT_TYPE_DEFAULTS,
+    ADMIN_ROLES,
     LedgerAccountType,
     TransactionStatus,
     TransactionType,
+    WalletFrozenBy,
     WalletStatus,
 )
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
@@ -163,13 +167,15 @@ async def ensure_user_wallet_for_currency(
 
 
 async def get_wallet_limit_usage(session: AsyncSession, wallet_id: uuid.UUID) -> tuple[int, int]:
-    now = datetime.now(UTC)
-    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    tz = ZoneInfo(get_settings().limit_timezone)
+    local_now = datetime.now(UTC).astimezone(tz)
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+    month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
     outgoing_types = (
         TransactionType.TRANSFER.value,
         TransactionType.WITHDRAWAL.value,
         TransactionType.MERCHANT_PAYMENT.value,
+        TransactionType.MERCHANT_SETTLEMENT.value,
         TransactionType.FX_SELL.value,
     )
     counted_statuses = (
@@ -233,6 +239,7 @@ async def serialize_wallet(session: AsyncSession, wallet: Wallet) -> dict[str, A
         "is_default": wallet.is_default,
         "status": wallet.status,
         "frozen_reason": wallet.frozen_reason,
+        "frozen_by": wallet.frozen_by,
         "available_balance_minor": available_minor,
         "held_balance_minor": held_minor,
         "total_balance_minor": total_minor,
@@ -273,12 +280,19 @@ async def freeze_wallet(
     reason: str,
     actor_user_id: uuid.UUID,
     actor_role: str,
+    frozen_by: WalletFrozenBy | None = None,
 ) -> Wallet:
     if wallet.status == WalletStatus.CLOSED.value:
         raise ConflictError("WALLET_CLOSED", "Closed wallets cannot be frozen.")
-    prev = {"status": wallet.status, "frozen_reason": wallet.frozen_reason}
+    resolved_frozen_by = frozen_by or (
+        WalletFrozenBy.OWNER
+        if wallet.user_id == actor_user_id and actor_role not in {r.value for r in ADMIN_ROLES}
+        else WalletFrozenBy.ADMIN
+    )
+    prev = {"status": wallet.status, "frozen_reason": wallet.frozen_reason, "frozen_by": wallet.frozen_by}
     wallet.status = WalletStatus.FROZEN.value
     wallet.frozen_reason = reason.strip() or "Frozen by request"
+    wallet.frozen_by = resolved_frozen_by.value
     wallet.updated_at = datetime.now(UTC)
     await session.flush()
 
@@ -291,7 +305,11 @@ async def freeze_wallet(
         target_id=str(wallet.id),
         reason=wallet.frozen_reason,
         previous_state=prev,
-        new_state={"status": wallet.status, "frozen_reason": wallet.frozen_reason},
+        new_state={
+            "status": wallet.status,
+            "frozen_reason": wallet.frozen_reason,
+            "frozen_by": wallet.frozen_by,
+        },
     )
     return wallet
 
@@ -304,10 +322,23 @@ async def update_wallet_status(
     reason: str,
     actor_user_id: uuid.UUID,
     actor_role: str,
+    frozen_by: WalletFrozenBy | None = None,
 ) -> Wallet:
-    prev = {"status": wallet.status, "frozen_reason": wallet.frozen_reason}
+    prev = {"status": wallet.status, "frozen_reason": wallet.frozen_reason, "frozen_by": wallet.frozen_by}
     wallet.status = new_status.value
-    wallet.frozen_reason = None if new_status == WalletStatus.ACTIVE else reason.strip()
+    if new_status == WalletStatus.ACTIVE:
+        wallet.frozen_reason = None
+        wallet.frozen_by = None
+    else:
+        wallet.frozen_reason = reason.strip()
+        wallet.frozen_by = (
+            frozen_by
+            or (
+                WalletFrozenBy.OWNER
+                if wallet.user_id == actor_user_id and actor_role not in {r.value for r in ADMIN_ROLES}
+                else WalletFrozenBy.ADMIN
+            )
+        ).value
     wallet.updated_at = datetime.now(UTC)
     await session.flush()
 
@@ -320,7 +351,11 @@ async def update_wallet_status(
         target_id=str(wallet.id),
         reason=reason,
         previous_state=prev,
-        new_state={"status": wallet.status, "frozen_reason": wallet.frozen_reason},
+        new_state={
+            "status": wallet.status,
+            "frozen_reason": wallet.frozen_reason,
+            "frozen_by": wallet.frozen_by,
+        },
     )
     return wallet
 

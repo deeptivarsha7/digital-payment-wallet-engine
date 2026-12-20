@@ -1,6 +1,7 @@
 """Central ORM model registry for SQLAlchemy metadata and Alembic migrations."""
 
 from nexora.modules.account.models import LedgerAccount, WalletBalance
+from nexora.modules.admin.models import AdminApprovalRequest
 from nexora.modules.analytics.models import SpendingBudget
 from nexora.modules.audit.models import AuditLog
 from nexora.modules.auth.models import UserCredential, UserSession
@@ -25,6 +26,7 @@ from nexora.modules.user.models import User
 from nexora.modules.wallet.models import TransactionHold, Wallet
 
 __all__ = [
+    "AdminApprovalRequest",
     "AuditLog",
     "Beneficiary",
     "Dispute",

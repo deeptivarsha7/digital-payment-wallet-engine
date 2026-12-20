@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -94,8 +95,38 @@ def decrypt_mfa_secret(stored_secret: str) -> str:
 
 
 def hash_token(token: str) -> str:
-    """Compute SHA-256 hex digest for refresh tokens, OTPs, and session tokens."""
+    """Compute SHA-256 hex digest for refresh tokens and session tokens."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def hash_otp(otp: str, *, context: str = "otp") -> str:
+    """Compute server-keyed HMAC-SHA256 digest for short OTPs and MFA recovery codes."""
+    settings = get_settings()
+    key = settings.jwt_secret_key.encode("utf-8")
+    msg = f"{context}:{otp.strip()}".encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_otp_digest(otp: str, stored_hash: str, *, context: str = "otp") -> bool:
+    """Constant-time verification against keyed HMAC digest (with SHA-256 fallback for in-flight legacy OTPs)."""
+    clean = otp.strip()
+    if hmac.compare_digest(hash_otp(clean, context=context), stored_hash):
+        return True
+    return hmac.compare_digest(hash_token(clean), stored_hash)
+
+
+def generate_recovery_codes(count: int = 8) -> tuple[list[str], list[str]]:
+    """Generate human-readable MFA backup recovery codes and their HMAC-SHA256 digests."""
+    plain_codes: list[str] = []
+    hashes: list[str] = []
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    for _ in range(count):
+        left = "".join(secrets.choice(alphabet) for _ in range(4))
+        right = "".join(secrets.choice(alphabet) for _ in range(4))
+        code = f"{left}-{right}"
+        plain_codes.append(code)
+        hashes.append(hash_otp(code, context="mfa_recovery"))
+    return plain_codes, hashes
 
 
 def generate_opaque_token(nbytes: int = 32) -> str:
@@ -129,22 +160,38 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=ttl)).timestamp()),
     }
-    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return jwt.encode(
+        payload,
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+        headers={"kid": settings.jwt_key_id},
+    )
 
 
 def decode_access_token(token: str, expected_scope: str = "access") -> dict[str, Any]:
     settings = get_settings()
-    try:
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret_key,
-            algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "role", "sid", "exp", "scope"]},
-        )
-    except jwt.ExpiredSignatureError as exc:
-        raise AuthenticationError("TOKEN_EXPIRED", "Access token has expired.") from exc
-    except jwt.PyJWTError as exc:
-        raise AuthenticationError("INVALID_TOKEN", "Invalid authentication token.") from exc
+    keys_to_try = [settings.jwt_secret_key]
+    if settings.jwt_previous_secret_key:
+        keys_to_try.append(settings.jwt_previous_secret_key)
+
+    payload: dict[str, Any] | None = None
+    last_exc: Exception | None = None
+    for candidate_key in keys_to_try:
+        try:
+            payload = jwt.decode(
+                token,
+                candidate_key,
+                algorithms=[settings.jwt_algorithm],
+                options={"require": ["sub", "role", "sid", "exp", "scope"]},
+            )
+            break
+        except jwt.ExpiredSignatureError as exc:
+            raise AuthenticationError("TOKEN_EXPIRED", "Access token has expired.") from exc
+        except jwt.PyJWTError as exc:
+            last_exc = exc
+
+    if payload is None:
+        raise AuthenticationError("INVALID_TOKEN", "Invalid authentication token.") from last_exc
 
     if payload.get("scope") != expected_scope:
         raise AuthenticationError(
@@ -162,9 +209,25 @@ def get_totp_uri(secret: str, email: str) -> str:
     return pyotp.TOTP(secret).provisioning_uri(name=email, issuer_name="NexaPay")
 
 
-def verify_totp_code(secret: str, code: str) -> bool:
+def verify_totp_code_with_step(secret: str, code: str) -> tuple[bool, int | None]:
+    """Verify TOTP code across +/-1 step window and return the matched 30s time-step index for replay checks."""
+    clean = code.strip()
+    if not clean.isdigit():
+        return False, None
     totp = pyotp.TOTP(secret)
-    return bool(totp.verify(code.strip(), valid_window=1))
+    now_ts = int(time.time())
+    base_step = now_ts // totp.interval
+    for offset in (0, -1, 1):
+        candidate_step = base_step + offset
+        expected = totp.at(candidate_step * totp.interval)
+        if hmac.compare_digest(expected, clean):
+            return True, candidate_step
+    return False, None
+
+
+def verify_totp_code(secret: str, code: str) -> bool:
+    ok, _ = verify_totp_code_with_step(secret, code)
+    return ok
 
 
 def sign_webhook_payload(raw_body: bytes, timestamp: str, secret: str | None = None) -> str:

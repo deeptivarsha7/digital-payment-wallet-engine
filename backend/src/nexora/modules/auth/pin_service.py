@@ -101,7 +101,8 @@ async def set_user_transaction_pin(
 ) -> None:
     validated = validate_pin_format(new_pin)
     cred = await session.get(UserCredential, user_id)
-    assert cred is not None
+    if cred is None:
+        raise AuthenticationError("CREDENTIAL_NOT_FOUND", "User credentials not found.")
     cred.transaction_pin_hash = hash_password(validated)
     cred.pin_failed_attempts = 0
     cred.pin_locked_until = None

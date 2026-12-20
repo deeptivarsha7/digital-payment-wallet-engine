@@ -20,6 +20,7 @@ from nexora.core.enums import (
 )
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.rate_limit import rate_limiter
 from nexora.modules.analytics.budget_alerts import evaluate_budget_thresholds
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
@@ -274,6 +275,7 @@ async def settle_merchant_wallet(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    await rate_limiter.check_and_increment(f"merchant:settle:{auth.user.id}", limit=30, window_seconds=60)
     merchant = await db.get(Merchant, merchant_id)
     if merchant is None:
         raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
@@ -281,7 +283,8 @@ async def settle_merchant_wallet(
         raise AuthorizationError("FORBIDDEN", "Not authorized to settle this merchant.")
 
     wallet = await db.get(Wallet, merchant.wallet_id)
-    assert wallet is not None
+    if wallet is None:
+        raise NotFoundError("WALLET_NOT_FOUND", "Merchant wallet not found.")
     validate_positive_minor(body.amount_minor)
 
     idem = await acquire_idempotency(
@@ -296,6 +299,17 @@ async def settle_merchant_wallet(
             status_code=idem.replay_status_code or 200,
             content={**idem.replay_body, "idempotent_replay": True},
         )
+
+    await evaluate_outgoing_risk(
+        db,
+        user_id=auth.user.id,
+        wallet=wallet,
+        operation="MERCHANT_SETTLEMENT",
+        amount_minor=body.amount_minor,
+        currency=wallet.currency,
+        step_up_verified=auth.step_up_verified,
+        enforce=True,
+    )
 
     sys_accounts = await ensure_system_accounts(db, wallet.currency, shard_key=wallet.id)
     clearing = sys_accounts[LedgerAccountType.SYSTEM_SETTLEMENT_CLEARING]
@@ -453,7 +467,8 @@ async def pay_merchant(
                     raise ValidationError("SELF_MERCHANT_PAYMENT", "Cannot pay your own merchant wallet.")
 
                 merchant_wallet = await session.get(Wallet, merchant.wallet_id)
-                assert merchant_wallet is not None
+                if merchant_wallet is None:
+                    raise NotFoundError("WALLET_NOT_FOUND", "Merchant wallet not found.")
                 if merchant_wallet.status != WalletStatus.ACTIVE.value:
                     raise ConflictError(
                         "MERCHANT_WALLET_UNAVAILABLE",

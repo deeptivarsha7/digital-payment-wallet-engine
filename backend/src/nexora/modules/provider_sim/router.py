@@ -3,8 +3,11 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.config import get_settings
 from nexora.core.database import get_db
 from nexora.core.enums import ADMIN_ROLES
+from nexora.core.exceptions import AuthorizationError
+from nexora.core.rate_limit import get_client_ip, rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, require_roles
 from nexora.modules.provider_sim.models import ProviderTransaction, WebhookEvent
 from nexora.modules.provider_sim.service import process_verified_provider_webhook
@@ -19,6 +22,9 @@ async def receive_provider_webhook(
     x_nexora_signature: str | None = Header(default=None, alias="X-Nexora-Signature"),
     db: AsyncSession = Depends(get_db),
 ):
+    await rate_limiter.check_and_increment(
+        f"webhook:ip:{get_client_ip(request)}", limit=300, window_seconds=60
+    )
     raw_body = await request.body()
     result = await process_verified_provider_webhook(
         db,
@@ -37,6 +43,11 @@ async def list_provider_simulator_records(
     auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    if get_settings().is_non_dev:
+        raise AuthorizationError(
+            "SIMULATOR_DISABLED_IN_PRODUCTION",
+            "Provider simulator inspection is disabled in non-development environments.",
+        )
     ptx_res = await db.execute(select(ProviderTransaction).order_by(ProviderTransaction.created_at.desc()).limit(100))
     wh_res = await db.execute(select(WebhookEvent).order_by(WebhookEvent.received_at.desc()).limit(100))
     return {

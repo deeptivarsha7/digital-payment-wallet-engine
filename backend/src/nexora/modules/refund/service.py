@@ -13,7 +13,13 @@ from nexora.core.enums import (
     TransactionStatus,
     TransactionType,
 )
-from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
+from nexora.core.exceptions import (
+    AuthorizationError,
+    ConflictError,
+    LedgerInvariantError,
+    NotFoundError,
+    ValidationError,
+)
 from nexora.core.money import format_minor, validate_positive_minor
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
 from nexora.modules.ledger.models import LedgerTransaction
@@ -77,10 +83,14 @@ async def execute_refund(
             f"Transaction in status '{orig.status}' is not eligible for refund.",
         )
 
-    assert orig.source_wallet_id is not None and orig.destination_wallet_id is not None
+    if orig.source_wallet_id is None or orig.destination_wallet_id is None:
+        raise LedgerInvariantError(
+            "Original transaction is missing source or destination wallet references.",
+        )
     dest_wallet = await session.get(Wallet, orig.destination_wallet_id)
     src_wallet = await session.get(Wallet, orig.source_wallet_id)
-    assert dest_wallet is not None and src_wallet is not None
+    if dest_wallet is None or src_wallet is None:
+        raise NotFoundError("WALLET_NOT_FOUND", "Originating transfer wallets could not be found.")
 
     is_admin = actor.role in {r.value for r in ADMIN_ROLES}
     if not is_admin and dest_wallet.user_id != actor.id:

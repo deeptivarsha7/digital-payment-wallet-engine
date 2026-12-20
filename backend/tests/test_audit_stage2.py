@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -317,7 +318,7 @@ async def test_mfa_key_rotation_and_non_destructive_downgrade(client: AsyncClien
     step_up = await client.post(
         "/api/v1/auth/step-up",
         headers={"Authorization": f"Bearer {tok}"},
-        json={"totp_code": pyotp.TOTP(plain_secret).now()},
+        json={"totp_code": pyotp.TOTP(plain_secret).at(int(time.time()) + 30)},
     )
     assert step_up.status_code == 200
 

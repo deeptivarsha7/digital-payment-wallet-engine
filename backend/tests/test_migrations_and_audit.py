@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -323,7 +324,7 @@ async def test_mfa_step_up_bypass_closed_encrypted_secret_and_password_revokes_o
     ok_step_up = await client.post(
         "/api/v1/auth/step-up",
         headers={"Authorization": f"Bearer {tok1}"},
-        json={"totp_code": pyotp.TOTP(plaintext_secret).now()},
+        json={"totp_code": pyotp.TOTP(plaintext_secret).at(int(time.time()) + 30)},
     )
     assert ok_step_up.status_code == 200
 

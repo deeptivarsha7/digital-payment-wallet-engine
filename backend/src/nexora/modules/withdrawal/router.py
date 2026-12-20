@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from nexora.core.config import get_settings
 from nexora.core.database import get_session_factory, run_with_deadlock_retry
 from nexora.core.enums import (
     EntryType,
@@ -17,8 +18,9 @@ from nexora.core.enums import (
     TransactionStatus,
     TransactionType,
 )
-from nexora.core.exceptions import NotFoundError
+from nexora.core.exceptions import AuthorizationError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.funding.models import PaymentMethod
@@ -57,8 +59,24 @@ async def initiate_withdrawal(
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     auth: AuthContext = Depends(require_payment_pin_if_enabled),
 ):
+    settings = get_settings()
+    await rate_limiter.check_and_increment(f"withdrawal:user:{auth.user.id}", limit=150, window_seconds=60)
     spec = validate_currency(body.currency)
     validate_positive_minor(body.amount_minor)
+
+    sim_enabled = settings.is_provider_simulator_enabled
+    if not sim_enabled and body.sim_mode != ProviderSimMode.SUCCESS:
+        raise AuthorizationError(
+            "PROVIDER_SIMULATOR_DISABLED",
+            "Client-chosen simulation modes are disabled in production environments.",
+        )
+    if (settings.require_verified_contact_for_payouts or settings.is_non_dev) and not (
+        auth.user.email_verified or auth.user.phone_verified
+    ):
+        raise AuthorizationError(
+            "CONTACT_VERIFICATION_REQUIRED",
+            "Verify your email or phone before initiating external bank payouts.",
+        )
     factory = get_session_factory()
 
     async def _run() -> tuple[int, dict]:
@@ -101,6 +119,11 @@ async def initiate_withdrawal(
                     pm = pm_res.scalars().first()
                     if pm is not None:
                         bank_label = f"{pm.label} ({pm.masked_identifier})"
+                if not sim_enabled and (pm is None or not pm.is_verified):
+                    raise ValidationError(
+                        "VERIFIED_BANK_REQUIRED",
+                        "A verified linked bank account is required for live payouts.",
+                    )
 
                 risk_res = await evaluate_outgoing_risk(
                     session,
@@ -115,10 +138,10 @@ async def initiate_withdrawal(
 
                 src_avail, src_held = await get_wallet_accounts(session, wallet.id)
                 provider_ref = generate_provider_ref("WDR")
-
+                effective_mode = body.sim_mode if sim_enabled else ProviderSimMode.TIMEOUT
                 initial_status = (
                     TransactionStatus.UNKNOWN
-                    if body.sim_mode in (ProviderSimMode.TIMEOUT, ProviderSimMode.UNAVAILABLE, ProviderSimMode.UNKNOWN)
+                    if sim_enabled and body.sim_mode in (ProviderSimMode.TIMEOUT, ProviderSimMode.UNAVAILABLE, ProviderSimMode.UNKNOWN)
                     else TransactionStatus.PENDING
                 )
 
@@ -177,10 +200,10 @@ async def initiate_withdrawal(
                     internal_transaction_id=tx.id,
                     amount_minor=body.amount_minor,
                     currency=spec.code,
-                    sim_mode=body.sim_mode,
+                    sim_mode=effective_mode,
                 )
 
-                if body.sim_mode in (
+                if sim_enabled and body.sim_mode in (
                     ProviderSimMode.SUCCESS,
                     ProviderSimMode.FAIL,
                     ProviderSimMode.DUPLICATE_WEBHOOK,
@@ -224,7 +247,7 @@ async def initiate_withdrawal(
                     "amount_minor": tx.amount_minor,
                     "amount_formatted": format_minor(tx.amount_minor, tx.currency),
                     "status": tx.status,
-                    "sim_mode": body.sim_mode.value,
+                    "sim_mode": body.sim_mode.value if sim_enabled else "WEBHOOK_ASYNC",
                     "created_at": tx.created_at.isoformat(),
                     "idempotent_replay": False,
                 }
@@ -235,7 +258,7 @@ async def initiate_withdrawal(
                     status_code=201,
                     response_body=resp,
                 )
-                if body.sim_mode == ProviderSimMode.DELAYED:
+                if sim_enabled and body.sim_mode == ProviderSimMode.DELAYED:
                     enqueue_scheduled_job(
                         session,
                         job_type="DELAYED_WITHDRAWAL_WEBHOOK",

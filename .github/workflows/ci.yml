@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, develop]
 
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -40,7 +43,10 @@ jobs:
           python-version: "3.12"
       - name: Install backend dependencies
         working-directory: backend
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
+      - name: Security vulnerability scan (pip-audit)
+        working-directory: backend
+        run: pip-audit -r requirements.txt
       - name: Lint with Ruff
         working-directory: backend
         run: ruff check src tests alembic
@@ -75,10 +81,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install, Test, Typecheck & Build Frontend
+      - name: Install, Audit, Test, Typecheck & Build Frontend
         working-directory: frontend
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
           npm test
           npx tsc --noEmit
           npm run build

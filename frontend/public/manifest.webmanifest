@@ -1,0 +1,16 @@
+{
+  "name": "NexaPay — Digital Payment Wallet",
+  "short_name": "NexaPay",
+  "description": "Double-entry digital wallet, P2P transfers, QR checkout, multi-currency vault, and financial ledger.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B1324",
+  "theme_color": "#0B1324",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

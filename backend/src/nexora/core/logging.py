@@ -38,11 +38,24 @@ def sanitize_log_data(data: Any) -> Any:
 
 
 def sanitize_validation_issues(errors: Any) -> list[dict[str, Any]]:
-    """Strip raw submitted input values from Pydantic errors so passwords/OTPs are never reflected."""
+    """Strip raw submitted input values and stringify non-JSON error contexts cleanly."""
     cleaned: list[dict[str, Any]] = []
     for err in errors or ():
         if isinstance(err, dict):
-            cleaned.append({k: v for k, v in err.items() if k != "input"})
+            item: dict[str, Any] = {}
+            for k, v in err.items():
+                if k == "input":
+                    continue
+                if k == "ctx" and isinstance(v, dict):
+                    item[k] = {
+                        ck: str(cv) if isinstance(cv, BaseException) else cv
+                        for ck, cv in v.items()
+                    }
+                elif isinstance(v, BaseException):
+                    item[k] = str(v)
+                else:
+                    item[k] = v
+            cleaned.append(item)
     return cleaned
 
 

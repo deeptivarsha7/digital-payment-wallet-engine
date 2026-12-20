@@ -6,6 +6,7 @@ from sqlalchemy import and_, case, exists, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.database import get_session_factory
 from nexora.core.enums import (
     DiscrepancyResolutionStatus,
     DiscrepancyType,
@@ -21,7 +22,10 @@ from nexora.modules.account.models import LedgerAccount, WalletBalance
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
 from nexora.modules.provider_sim.models import ProviderTransaction
-from nexora.modules.provider_sim.service import _handle_funding_webhook, _handle_withdrawal_webhook
+from nexora.modules.provider_sim.service import (
+    apply_provider_funding_settlement,
+    apply_provider_withdrawal_settlement,
+)
 from nexora.modules.reconciliation.models import ReconciliationDiscrepancy, ReconciliationRun
 
 
@@ -274,12 +278,66 @@ async def run_reconciliation(
                             currency=itx.currency,
                         )
 
-    # Internal accounting integrity checks: per-currency sums, unbalanced transactions,
-    # balance projection vs ledger recomputation, and negative user balance guard.
-    currency_rows = (
-        await session.execute(
+    # Internal accounting integrity checks inside a single PostgreSQL REPEATABLE READ MVCC snapshot
+    # so concurrent committed transfers between statements cannot produce false projection drift.
+    snap_factory = get_session_factory()
+    async with snap_factory() as snap_session:
+        await snap_session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        currency_rows = (
+            await snap_session.execute(
+                select(
+                    LedgerEntry.currency,
+                    func.coalesce(
+                        func.sum(case((LedgerEntry.entry_type == EntryType.DEBIT.value, LedgerEntry.amount_minor), else_=0)),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(case((LedgerEntry.entry_type == EntryType.CREDIT.value, LedgerEntry.amount_minor), else_=0)),
+                        0,
+                    ),
+                ).group_by(LedgerEntry.currency)
+            )
+        ).all()
+        currency_totals: dict[str, dict[str, Any]] = {}
+        all_currencies_balanced = True
+        for curr, d_sum, c_sum in currency_rows:
+            d_int, c_int = int(d_sum), int(c_sum)
+            bal_ok = d_int == c_int
+            if not bal_ok:
+                all_currencies_balanced = False
+            currency_totals[curr] = {
+                "total_debits_minor": d_int,
+                "total_credits_minor": c_int,
+                "is_balanced": bal_ok,
+            }
+
+        unbalanced_tx_rows = (
+            await snap_session.execute(
+                select(LedgerEntry.transaction_id)
+                .group_by(LedgerEntry.transaction_id)
+                .having(
+                    (func.count(LedgerEntry.id) < 2)
+                    | (
+                        func.coalesce(
+                            func.sum(
+                                case((LedgerEntry.entry_type == EntryType.DEBIT.value, LedgerEntry.amount_minor), else_=0)
+                            ),
+                            0,
+                        )
+                        != func.coalesce(
+                            func.sum(
+                                case((LedgerEntry.entry_type == EntryType.CREDIT.value, LedgerEntry.amount_minor), else_=0)
+                            ),
+                            0,
+                        )
+                    )
+                )
+            )
+        ).all()
+
+        entry_sums_res = await snap_session.execute(
             select(
-                LedgerEntry.currency,
+                LedgerEntry.account_id,
                 func.coalesce(
                     func.sum(case((LedgerEntry.entry_type == EntryType.DEBIT.value, LedgerEntry.amount_minor), else_=0)),
                     0,
@@ -288,92 +346,42 @@ async def run_reconciliation(
                     func.sum(case((LedgerEntry.entry_type == EntryType.CREDIT.value, LedgerEntry.amount_minor), else_=0)),
                     0,
                 ),
-            ).group_by(LedgerEntry.currency)
+            ).group_by(LedgerEntry.account_id)
         )
-    ).all()
-    currency_totals: dict[str, dict[str, Any]] = {}
-    all_currencies_balanced = True
-    for curr, d_sum, c_sum in currency_rows:
-        d_int, c_int = int(d_sum), int(c_sum)
-        bal_ok = d_int == c_int
-        if not bal_ok:
-            all_currencies_balanced = False
-        currency_totals[curr] = {
-            "total_debits_minor": d_int,
-            "total_credits_minor": c_int,
-            "is_balanced": bal_ok,
-        }
+        entry_sums_map = {aid: (int(d), int(c)) for aid, d, c in entry_sums_res.all()}
 
-    unbalanced_tx_rows = (
-        await session.execute(
-            select(LedgerEntry.transaction_id)
-            .group_by(LedgerEntry.transaction_id)
-            .having(
-                (func.count(LedgerEntry.id) < 2)
-                | (
-                    func.coalesce(
-                        func.sum(
-                            case((LedgerEntry.entry_type == EntryType.DEBIT.value, LedgerEntry.amount_minor), else_=0)
-                        ),
-                        0,
-                    )
-                    != func.coalesce(
-                        func.sum(
-                            case((LedgerEntry.entry_type == EntryType.CREDIT.value, LedgerEntry.amount_minor), else_=0)
-                        ),
-                        0,
-                    )
+        acct_bal_rows = (
+            await snap_session.execute(
+                select(LedgerAccount, WalletBalance).join(WalletBalance, WalletBalance.account_id == LedgerAccount.id)
+            )
+        ).all()
+        projection_mismatches: list[dict[str, Any]] = []
+        negative_user_balances: list[dict[str, Any]] = []
+        for acct, wb in acct_bal_rows:
+            d_tot, c_tot = entry_sums_map.get(acct.id, (0, 0))
+            expected = (
+                (d_tot - c_tot) if acct.normal_balance == NormalBalance.DEBIT.value else (c_tot - d_tot)
+            )
+            if wb.balance_minor != expected:
+                projection_mismatches.append(
+                    {
+                        "account_id": str(acct.id),
+                        "account_code": acct.account_code,
+                        "currency": acct.currency,
+                        "projected_minor": wb.balance_minor,
+                        "ledger_expected_minor": expected,
+                    }
                 )
-            )
-        )
-    ).all()
-
-    entry_sums_res = await session.execute(
-        select(
-            LedgerEntry.account_id,
-            func.coalesce(
-                func.sum(case((LedgerEntry.entry_type == EntryType.DEBIT.value, LedgerEntry.amount_minor), else_=0)),
-                0,
-            ),
-            func.coalesce(
-                func.sum(case((LedgerEntry.entry_type == EntryType.CREDIT.value, LedgerEntry.amount_minor), else_=0)),
-                0,
-            ),
-        ).group_by(LedgerEntry.account_id)
-    )
-    entry_sums_map = {aid: (int(d), int(c)) for aid, d, c in entry_sums_res.all()}
-
-    acct_bal_rows = (
-        await session.execute(
-            select(LedgerAccount, WalletBalance).join(WalletBalance, WalletBalance.account_id == LedgerAccount.id)
-        )
-    ).all()
-    projection_mismatches: list[dict[str, Any]] = []
-    negative_user_balances: list[dict[str, Any]] = []
-    for acct, wb in acct_bal_rows:
-        d_tot, c_tot = entry_sums_map.get(acct.id, (0, 0))
-        expected = (
-            (d_tot - c_tot) if acct.normal_balance == NormalBalance.DEBIT.value else (c_tot - d_tot)
-        )
-        if wb.balance_minor != expected:
-            projection_mismatches.append(
-                {
-                    "account_id": str(acct.id),
-                    "account_code": acct.account_code,
-                    "currency": acct.currency,
-                    "projected_minor": wb.balance_minor,
-                    "ledger_expected_minor": expected,
-                }
-            )
-        if wb.wallet_id is not None and wb.balance_minor < 0:
-            negative_user_balances.append(
-                {
-                    "wallet_id": str(wb.wallet_id),
-                    "account_id": str(acct.id),
-                    "currency": acct.currency,
-                    "balance_minor": wb.balance_minor,
-                }
-            )
+            if wb.wallet_id is not None and wb.balance_minor < 0:
+                negative_user_balances.append(
+                    {
+                        "wallet_id": str(wb.wallet_id),
+                        "account_id": str(acct.id),
+                        "currency": acct.currency,
+                        "balance_minor": wb.balance_minor,
+                    }
+                )
+        await snap_session.rollback()
 
     ledger_integrity = {
         "is_healthy": (
@@ -508,14 +516,14 @@ async def recover_stuck_unknown_transactions(
             still_pending += 1
             continue
         if tx.tx_type == TransactionType.FUNDING.value:
-            await _handle_funding_webhook(
+            await apply_provider_funding_settlement(
                 session,
                 tx=tx,
                 reported_status=ptx.status,
                 reason="Stuck UNKNOWN auto-recovery against authoritative provider record",
             )
         else:
-            await _handle_withdrawal_webhook(
+            await apply_provider_withdrawal_settlement(
                 session,
                 tx=tx,
                 reported_status=ptx.status,
@@ -607,14 +615,14 @@ async def resolve_discrepancy(
             )
 
         if itx.tx_type == TransactionType.FUNDING.value:
-            await _handle_funding_webhook(
+            await apply_provider_funding_settlement(
                 session,
                 tx=itx,
                 reported_status=ptx.status,
                 reason=f"Reconciliation recovery: {note}",
             )
         elif itx.tx_type == TransactionType.WITHDRAWAL.value:
-            await _handle_withdrawal_webhook(
+            await apply_provider_withdrawal_settlement(
                 session,
                 tx=itx,
                 reported_status=ptx.status,

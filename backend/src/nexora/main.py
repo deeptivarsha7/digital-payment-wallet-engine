@@ -1,23 +1,27 @@
 import asyncio
+import hmac
 import logging
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from sqlalchemy import delete, text
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from nexora.core.config import get_settings
 from nexora.core.database import dispose_database, get_engine, get_session_factory
 from nexora.core.exceptions import NexoraError
 from nexora.core.logging import configure_logging, request_id_ctx, sanitize_validation_issues
 from nexora.core.metrics import HTTP_REQUEST_DURATION_SECONDS, HTTP_REQUESTS_TOTAL, metrics_payload
-from nexora.core.rate_limit import rate_limiter
+from nexora.core.rate_limit import get_client_ip, rate_limiter
 from nexora.modules.admin.router import router as admin_router
 from nexora.modules.analytics.router import router as analytics_router
+from nexora.modules.auth.models import UserSession
 from nexora.modules.auth.router import router as auth_router
 from nexora.modules.contacts.router import router as contacts_router
 from nexora.modules.dispute.router import router as dispute_router
@@ -84,9 +88,16 @@ async def _idempotency_purge_loop() -> None:
         try:
             async with factory() as session:
                 await purge_expired_idempotency_records(session)
+                cutoff = datetime.now(UTC) - timedelta(days=30)
+                await session.execute(
+                    delete(UserSession).where(
+                        (UserSession.expires_at < cutoff)
+                        | ((UserSession.is_revoked.is_(True)) & (UserSession.last_seen_at < cutoff))
+                    )
+                )
                 await session.commit()
         except Exception as exc:
-            logger.warning("Idempotency purge iteration failed: %s", exc)
+            logger.warning("Maintenance purge iteration failed: %s", exc)
         await asyncio.sleep(3600)
 
 
@@ -198,6 +209,13 @@ def create_app() -> FastAPI:
             start = time.perf_counter()
             response: Response | None = None
             try:
+                if request.url.path.startswith("/api/"):
+                    client_ip = get_client_ip(request)
+                    await rate_limiter.check_and_increment(
+                        f"global:ip:{client_ip}",
+                        limit=settings.rate_limit_per_minute,
+                        window_seconds=60,
+                    )
                 response = await call_next(request)
             except NexoraError as exc:
                 response = JSONResponse(
@@ -211,10 +229,26 @@ def create_app() -> FastAPI:
                         }
                     },
                 )
+            except (DBAPIError, OperationalError) as exc:
+                msg = str(exc).lower()
+                if any(tok in msg for tok in ("lock timeout", "55p03", "statement timeout", "57014")):
+                    response = JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": {
+                                "code": "RETRYABLE_DB_CONTENTION",
+                                "message": "Database lock or query timeout; retry shortly.",
+                                "details": {},
+                                "request_id": req_id,
+                            }
+                        },
+                    )
+                else:
+                    raise
             elapsed = time.perf_counter() - start
 
             route_obj = request.scope.get("route")
-            path_label = getattr(route_obj, "path", None) or request.url.path
+            path_label = getattr(route_obj, "path", None) or "unmatched"
             status_str = str(response.status_code) if response is not None else "500"
             HTTP_REQUESTS_TOTAL.labels(
                 method=request.method,
@@ -228,7 +262,9 @@ def create_app() -> FastAPI:
                 response.headers["X-Content-Type-Options"] = "nosniff"
                 response.headers["X-Frame-Options"] = "DENY"
                 response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-                response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+                response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=(self)"
+                if settings.is_non_dev:
+                    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
                 if request.url.path.startswith("/api/v1"):
                     response.headers["Cache-Control"] = "no-store"
             return response
@@ -272,19 +308,28 @@ def create_app() -> FastAPI:
     @app.get("/health/ready", tags=["Health & Observability"])
     async def ready():
         factory = get_session_factory()
-        async with factory() as session:
-            await session.execute(text("SELECT 1"))
-        redis_status = "disabled"
-        if rate_limiter._redis is not None:
-            try:
-                await rate_limiter._redis.ping()
-                redis_status = "connected"
-            except Exception:
-                redis_status = "degraded"
+        try:
+            async with factory() as session:
+                await session.execute(text("SELECT 1"))
+        except Exception:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unavailable", "database": "disconnected", "redis": "unknown"},
+            )
+        redis_status = await rate_limiter.get_health_status()
         return {"status": "ready", "database": "connected", "redis": redis_status}
 
     @app.get("/metrics", tags=["Health & Observability"])
-    async def metrics():
+    async def metrics(request: Request):
+        if settings.metrics_token:
+            auth_hdr = request.headers.get("authorization", "")
+            expected = f"Bearer {settings.metrics_token}"
+            if not hmac.compare_digest(auth_hdr, expected):
+                return JSONResponse(status_code=403, content={"error": {"code": "METRICS_FORBIDDEN"}})
+        elif settings.is_non_dev:
+            client_host = request.client.host if request.client else ""
+            if not client_host.startswith("127.") and client_host not in ("::1", "localhost"):
+                return JSONResponse(status_code=403, content={"error": {"code": "METRICS_INTERNAL_ONLY"}})
         data, content_type = metrics_payload()
         return Response(content=data, media_type=content_type)
 

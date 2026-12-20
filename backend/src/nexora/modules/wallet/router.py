@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db
-from nexora.core.enums import WalletStatus
+from nexora.core.enums import WalletFrozenBy, WalletStatus
 from nexora.core.exceptions import AuthorizationError, ConflictError, RiskRejectedError
 from nexora.core.money import validate_currency
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
@@ -137,8 +137,8 @@ async def unfreeze_my_wallet(
         return await serialize_wallet(db, wallet)
     if wallet.status == WalletStatus.SUSPENDED.value:
         raise AuthorizationError("ADMIN_UNFREEZE_REQUIRED", "Suspended wallets require administrator review.")
-    if wallet.frozen_reason and "Admin" in wallet.frozen_reason:
-        raise AuthorizationError("ADMIN_UNFREEZE_REQUIRED", "Admin-frozen wallets require administrator approval.")
+    if wallet.frozen_by in (WalletFrozenBy.ADMIN.value, WalletFrozenBy.SYSTEM.value):
+        raise AuthorizationError("ADMIN_UNFREEZE_REQUIRED", "Compliance or admin-frozen wallets require administrator approval.")
     if not auth.step_up_verified:
         raise RiskRejectedError(
             code="RISK_REQUIRE_STEP_UP_AUTH",

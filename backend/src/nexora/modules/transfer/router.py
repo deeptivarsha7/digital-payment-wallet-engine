@@ -6,6 +6,8 @@ from pydantic import BaseModel, EmailStr, Field
 
 from nexora.core.database import get_session_factory, run_with_deadlock_retry
 from nexora.core.enums import SpendingCategory
+from nexora.core.exceptions import AuthenticationError
+from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.transfer.service import execute_p2p_transfer
@@ -31,13 +33,15 @@ async def create_transfer(
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     auth: AuthContext = Depends(require_payment_pin_if_enabled),
 ):
+    await rate_limiter.check_and_increment(f"transfer:user:{auth.user.id}", limit=120, window_seconds=60)
     factory = get_session_factory()
 
     async def _run() -> tuple[int, dict]:
         async with factory() as session:
             try:
                 sender = await session.get(User, auth.user.id)
-                assert sender is not None
+                if sender is None:
+                    raise AuthenticationError("USER_NOT_FOUND", "Sender account not found.")
                 status_code, payload = await execute_p2p_transfer(
                     session,
                     sender_user=sender,

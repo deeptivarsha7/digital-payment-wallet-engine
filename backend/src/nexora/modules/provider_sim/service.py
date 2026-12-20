@@ -21,6 +21,7 @@ from nexora.core.enums import (
 from nexora.core.exceptions import (
     AuthenticationError,
     ConflictError,
+    LedgerInvariantError,
     NotFoundError,
     StateTransitionError,
     ValidationError,
@@ -185,13 +186,18 @@ async def process_verified_provider_webhook(
             delivery_attempts=1,
             received_at=now,
         )
-        .on_conflict_do_nothing(index_elements=["provider_event_id"])
+        .on_conflict_do_nothing(index_elements=["provider_name", "provider_event_id"])
         .returning(WebhookEvent.id)
     )
     inserted = (await session.execute(ins)).scalar_one_or_none()
     if inserted is None:
         existing_wh_res = await session.execute(
-            select(WebhookEvent).where(WebhookEvent.provider_event_id == provider_event_id).with_for_update()
+            select(WebhookEvent)
+            .where(
+                WebhookEvent.provider_name == provider_name,
+                WebhookEvent.provider_event_id == provider_event_id,
+            )
+            .with_for_update()
         )
         existing_wh = existing_wh_res.scalar_one_or_none()
         if existing_wh is not None:
@@ -204,7 +210,8 @@ async def process_verified_provider_webhook(
         }
 
     wh_row = await session.get(WebhookEvent, inserted)
-    assert wh_row is not None
+    if wh_row is None:
+        raise LedgerInvariantError("Webhook event row could not be loaded after reservation.")
 
     tx_res = await session.execute(
         select(LedgerTransaction)
@@ -217,7 +224,8 @@ async def process_verified_provider_webhook(
         wh_row.error_message = "Internal transaction not found for provider_reference"
         wh_row.last_error_at = now
         wh_row.processed_at = now
-        await session.flush()
+        await session.commit()
+        WEBHOOK_EVENTS_TOTAL.labels(status="FAILED_TX_NOT_FOUND", operation_type=payload_op_type or "UNKNOWN").inc()
         raise NotFoundError("TRANSACTION_NOT_FOUND", "No matching internal transaction for webhook.")
 
     if payload_op_type and payload_op_type != tx.tx_type:
@@ -319,7 +327,8 @@ async def _handle_funding_webhook(
             raise StateTransitionError(tx.status, TransactionStatus.SUCCEEDED.value)
 
         sys_accounts = await ensure_system_accounts(session, tx.currency, shard_key=tx.destination_wallet_id)
-        assert tx.destination_wallet_id is not None
+        if tx.destination_wallet_id is None:
+            raise LedgerInvariantError("Funding transaction missing destination_wallet_id.")
         dest_avail, _ = await get_wallet_accounts(session, tx.destination_wallet_id)
         ext_funding = sys_accounts[LedgerAccountType.SYSTEM_EXTERNAL_FUNDING]
 
@@ -385,7 +394,8 @@ async def _handle_withdrawal_webhook(
     if hold is None:
         raise NotFoundError("WITHDRAWAL_HOLD_NOT_FOUND", "Withdrawal hold record not found.")
 
-    assert tx.source_wallet_id is not None
+    if tx.source_wallet_id is None:
+        raise LedgerInvariantError("Withdrawal transaction missing source_wallet_id.")
     src_avail, src_held = await get_wallet_accounts(session, tx.source_wallet_id)
 
     if reported_status == "SUCCEEDED":
@@ -562,6 +572,9 @@ class SimulatorProviderAdapter:
         ts = str(int(datetime.now(UTC).timestamp()))
         return raw_body, sign_webhook_payload(raw_body, ts)
 
+
+apply_provider_funding_settlement = _handle_funding_webhook
+apply_provider_withdrawal_settlement = _handle_withdrawal_webhook
 
 _simulator_adapter = SimulatorProviderAdapter()
 

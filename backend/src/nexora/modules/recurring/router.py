@@ -1,3 +1,4 @@
+import calendar
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -8,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db, get_session_factory
 from nexora.core.enums import RecurringFrequency, RecurringStatus
-from nexora.core.exceptions import AuthorizationError, NotFoundError, ValidationError
+from nexora.core.exceptions import AuthorizationError, NexoraError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.notification.models import Notification
@@ -38,7 +39,10 @@ def _advance_next_run(current: datetime, frequency: str) -> datetime:
         return current + timedelta(days=1)
     if frequency == RecurringFrequency.WEEKLY.value:
         return current + timedelta(weeks=1)
-    return current + timedelta(days=30)
+    year = current.year + (1 if current.month == 12 else 0)
+    month = 1 if current.month == 12 else current.month + 1
+    max_day = calendar.monthrange(year, month)[1]
+    return current.replace(year=year, month=month, day=min(current.day, max_day))
 
 
 async def process_due_recurring_payments(user_id: uuid.UUID | None = None) -> int:
@@ -87,11 +91,18 @@ async def process_due_recurring_payments(user_id: uuid.UUID | None = None) -> in
                 if rp.max_executions is not None and rp.execution_count >= rp.max_executions:
                     rp.status = RecurringStatus.COMPLETED.value
                 else:
-                    rp.next_run_at = _advance_next_run(now, rp.frequency)
+                    next_dt = _advance_next_run(rp.next_run_at, rp.frequency)
+                    while next_dt <= now:
+                        next_dt = _advance_next_run(next_dt, rp.frequency)
+                    rp.next_run_at = next_dt
                 processed += 1
             except Exception as exc:
                 rp.consecutive_failures += 1
-                rp.last_error = str(exc)[:240]
+                rp.last_error = (
+                    f"{exc.code}: {exc.message}"[:240]
+                    if isinstance(exc, NexoraError)
+                    else exc.__class__.__name__
+                )
                 if rp.consecutive_failures >= 3:
                     rp.status = RecurringStatus.PAUSED.value
                     session.add(

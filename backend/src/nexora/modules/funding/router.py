@@ -1,14 +1,17 @@
 import secrets
 import uuid
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.config import get_settings
 from nexora.core.database import get_db
 from nexora.core.enums import (
+    KycTier,
     PaymentMethodType,
     ProviderSimMode,
     SpendingCategory,
@@ -16,11 +19,13 @@ from nexora.core.enums import (
     TransactionType,
     WalletStatus,
 )
-from nexora.core.exceptions import ConflictError, NotFoundError
+from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.funding.models import PaymentMethod
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
+from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.ledger.service import create_pending_transaction
 from nexora.modules.provider_sim.jobs import enqueue_scheduled_job
 from nexora.modules.provider_sim.service import (
@@ -171,8 +176,51 @@ async def initiate_funding(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    settings = get_settings()
+    await rate_limiter.check_and_increment(f"funding:user:{auth.user.id}", limit=60, window_seconds=60)
     spec = validate_currency(body.currency)
     validate_positive_minor(body.amount_minor)
+
+    sim_enabled = settings.is_provider_simulator_enabled
+    if not sim_enabled and body.sim_mode != ProviderSimMode.SUCCESS:
+        raise AuthorizationError(
+            "PROVIDER_SIMULATOR_DISABLED",
+            "Client-chosen simulation modes are disabled in production environments.",
+        )
+
+    if body.amount_minor > settings.max_funding_per_tx_minor:
+        raise ValidationError(
+            "FUNDING_LIMIT_EXCEEDED",
+            f"Single funding request exceeds maximum permitted limit ({format_minor(settings.max_funding_per_tx_minor, spec.code)}).",
+        )
+
+    scale = 10**spec.minor_unit_digits
+    kyc_daily_funding_cap = {
+        KycTier.BASIC.value: 250_000 * scale,
+        KycTier.VERIFIED.value: 1_000_000 * scale,
+        KycTier.FULL.value: 5_000_000 * scale,
+    }.get(auth.user.kyc_tier, 250_000 * scale)
+    day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    funded_today = int(
+        (
+            await db.execute(
+                select(func.coalesce(func.sum(LedgerTransaction.amount_minor), 0)).where(
+                    LedgerTransaction.initiator_user_id == auth.user.id,
+                    LedgerTransaction.tx_type == TransactionType.FUNDING.value,
+                    LedgerTransaction.currency == spec.code,
+                    LedgerTransaction.status.in_(
+                        [TransactionStatus.SUCCEEDED.value, TransactionStatus.PENDING.value]
+                    ),
+                    LedgerTransaction.created_at >= day_start,
+                )
+            )
+        ).scalar_one()
+    )
+    if funded_today + body.amount_minor > kyc_daily_funding_cap:
+        raise AuthorizationError(
+            "KYC_FUNDING_LIMIT_EXCEEDED",
+            f"Daily funding cap for KYC tier '{auth.user.kyc_tier}' reached.",
+        )
 
     idem = await acquire_idempotency(
         db,
@@ -213,9 +261,10 @@ async def initiate_funding(
             method_label = f"{pm_default.label} ({pm_default.masked_identifier})"
 
     provider_ref = generate_provider_ref("FND")
+    effective_mode = body.sim_mode if sim_enabled else ProviderSimMode.TIMEOUT
     initial_status = (
         TransactionStatus.UNKNOWN
-        if body.sim_mode in (ProviderSimMode.TIMEOUT, ProviderSimMode.UNAVAILABLE, ProviderSimMode.UNKNOWN)
+        if sim_enabled and body.sim_mode in (ProviderSimMode.TIMEOUT, ProviderSimMode.UNAVAILABLE, ProviderSimMode.UNKNOWN)
         else TransactionStatus.PENDING
     )
 
@@ -233,9 +282,9 @@ async def initiate_funding(
         metadata={
             "method_type": body.method_type.value,
             "method_label": method_label,
-            "sim_mode": body.sim_mode.value,
+            "sim_mode": body.sim_mode.value if sim_enabled else "LIVE_WEBHOOK_PENDING",
         },
-        reason=f"Funding initiated ({body.sim_mode.value})",
+        reason=(f"Funding initiated ({body.sim_mode.value})" if sim_enabled else "Funding awaiting verified provider webhook"),
     )
 
     await register_provider_operation(
@@ -245,10 +294,10 @@ async def initiate_funding(
         internal_transaction_id=tx.id,
         amount_minor=body.amount_minor,
         currency=spec.code,
-        sim_mode=body.sim_mode,
+        sim_mode=effective_mode,
     )
 
-    if body.sim_mode in (ProviderSimMode.SUCCESS, ProviderSimMode.FAIL, ProviderSimMode.DUPLICATE_WEBHOOK):
+    if sim_enabled and body.sim_mode in (ProviderSimMode.SUCCESS, ProviderSimMode.FAIL, ProviderSimMode.DUPLICATE_WEBHOOK):
         reported = "FAILED" if body.sim_mode == ProviderSimMode.FAIL else "SUCCEEDED"
         raw_body, headers = build_signed_webhook(
             provider_event_id=f"evt-{secrets.token_hex(8)}",
@@ -284,7 +333,7 @@ async def initiate_funding(
         "amount_minor": tx.amount_minor,
         "amount_formatted": format_minor(tx.amount_minor, tx.currency),
         "status": tx.status,
-        "sim_mode": body.sim_mode.value,
+        "sim_mode": body.sim_mode.value if sim_enabled else "WEBHOOK_ASYNC",
         "created_at": tx.created_at.isoformat(),
         "idempotent_replay": False,
     }
@@ -295,7 +344,7 @@ async def initiate_funding(
         status_code=201,
         response_body=resp,
     )
-    if body.sim_mode == ProviderSimMode.DELAYED:
+    if sim_enabled and body.sim_mode == ProviderSimMode.DELAYED:
         enqueue_scheduled_job(
             db,
             job_type="DELAYED_FUNDING_WEBHOOK",

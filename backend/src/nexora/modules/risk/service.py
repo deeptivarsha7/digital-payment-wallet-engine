@@ -1,13 +1,16 @@
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.config import get_settings
 from nexora.core.database import get_session_factory
-from nexora.core.enums import RiskDecision, TransactionStatus, TransactionType, WalletStatus
+from nexora.core.enums import KycTier, RiskDecision, TransactionStatus, TransactionType, WalletStatus
 from nexora.core.exceptions import RiskRejectedError
 from nexora.core.logging import request_id_ctx
 from nexora.core.metrics import RISK_DECISIONS_TOTAL
@@ -16,7 +19,19 @@ from nexora.core.rate_limit import rate_limiter
 from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.limits.models import TransactionLimit
 from nexora.modules.risk.models import RiskAssessment
+from nexora.modules.user.models import User
 from nexora.modules.wallet.models import Wallet
+
+
+def _kyc_tier_caps(tier: str, scale: int, *, strict: bool) -> tuple[int, int]:
+    """Return (daily_cap_minor, monthly_cap_minor) scaled by currency minor-unit factor."""
+    if tier == KycTier.FULL.value:
+        return (1_000_000 * scale, 5_000_000 * scale)
+    if tier == KycTier.VERIFIED.value:
+        return (250_000 * scale, 1_000_000 * scale)
+    if strict:
+        return (10_000 * scale, 25_000 * scale)
+    return (250_000 * scale, 1_000_000 * scale)
 
 
 @dataclass
@@ -58,24 +73,38 @@ async def evaluate_outgoing_risk(
 
     # Rule 2 & 3: Lock wallet limit row FOR UPDATE before reading daily/monthly expenditure
     # so concurrent outgoing requests against the same wallet cannot race past spending limits.
-    limits_res = await session.execute(
-        select(TransactionLimit)
-        .where(TransactionLimit.wallet_id == wallet.id)
-        .with_for_update()
-    )
+    settings = get_settings()
+    limits_stmt = select(TransactionLimit).where(TransactionLimit.wallet_id == wallet.id)
+    if enforce:
+        limits_stmt = limits_stmt.with_for_update()
+    limits_res = await session.execute(limits_stmt)
     limits = limits_res.scalar_one_or_none()
-    if limits is None:
+    if limits is None and enforce:
         # Defensive serialization lock when a custom wallet lacks a limit row
         await session.execute(select(Wallet.id).where(Wallet.id == wallet.id).with_for_update())
 
     if limits is not None and decision != RiskDecision.REJECT:
+        user_row = await session.get(User, user_id)
+        kyc_tier = user_row.kyc_tier if user_row is not None else KycTier.BASIC.value
+        tier_daily_cap, tier_monthly_cap = _kyc_tier_caps(
+            kyc_tier,
+            scale,
+            strict=settings.is_non_dev or settings.require_verified_contact_for_payouts,
+        )
+        effective_daily_limit = min(limits.daily_limit_minor, tier_daily_cap)
+        effective_monthly_limit = min(limits.monthly_limit_minor, tier_monthly_cap)
+
         if amount_minor > limits.per_transaction_limit_minor:
             reason_codes.append("PER_TRANSACTION_LIMIT_EXCEEDED")
             score = max(score, 90)
             decision = RiskDecision.REJECT
 
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        tz = ZoneInfo(settings.limit_timezone)
+        local_now = now.astimezone(tz)
+        day_key = local_now.strftime("%Y-%m-%d")
+        month_key = local_now.strftime("%Y-%m")
+        day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+        month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
 
         outgoing_types = (
             TransactionType.TRANSFER.value,
@@ -95,31 +124,55 @@ async def evaluate_outgoing_risk(
             0,
         )
 
-        daily_sum_res = await session.execute(
-            select(net_spent_expr).where(
-                LedgerTransaction.source_wallet_id == wallet.id,
-                LedgerTransaction.tx_type.in_(outgoing_types),
-                LedgerTransaction.status.in_(counted_statuses),
-                LedgerTransaction.created_at >= day_start,
+        if limits.usage_day_key == day_key:
+            daily_spent = int(limits.daily_spent_minor)
+        else:
+            daily_sum_res = await session.execute(
+                select(net_spent_expr).where(
+                    LedgerTransaction.source_wallet_id == wallet.id,
+                    LedgerTransaction.tx_type.in_(outgoing_types),
+                    LedgerTransaction.status.in_(counted_statuses),
+                    LedgerTransaction.created_at >= day_start,
+                )
             )
-        )
-        daily_spent = int(daily_sum_res.scalar_one())
-        if daily_spent + amount_minor > limits.daily_limit_minor:
-            reason_codes.append("DAILY_LIMIT_EXCEEDED")
+            daily_spent = int(daily_sum_res.scalar_one())
+            if enforce:
+                limits.usage_day_key = day_key
+                limits.daily_spent_minor = daily_spent
+
+        if daily_spent + amount_minor > effective_daily_limit:
+            reason_codes.append(
+                "KYC_DAILY_LIMIT_EXCEEDED"
+                if effective_daily_limit < limits.daily_limit_minor
+                and daily_spent + amount_minor <= limits.daily_limit_minor
+                else "DAILY_LIMIT_EXCEEDED"
+            )
             score = max(score, 90)
             decision = RiskDecision.REJECT
 
-        monthly_sum_res = await session.execute(
-            select(net_spent_expr).where(
-                LedgerTransaction.source_wallet_id == wallet.id,
-                LedgerTransaction.tx_type.in_(outgoing_types),
-                LedgerTransaction.status.in_(counted_statuses),
-                LedgerTransaction.created_at >= month_start,
+        if limits.usage_month_key == month_key:
+            monthly_spent = int(limits.monthly_spent_minor)
+        else:
+            monthly_sum_res = await session.execute(
+                select(net_spent_expr).where(
+                    LedgerTransaction.source_wallet_id == wallet.id,
+                    LedgerTransaction.tx_type.in_(outgoing_types),
+                    LedgerTransaction.status.in_(counted_statuses),
+                    LedgerTransaction.created_at >= month_start,
+                )
             )
-        )
-        monthly_spent = int(monthly_sum_res.scalar_one())
-        if monthly_spent + amount_minor > limits.monthly_limit_minor:
-            reason_codes.append("MONTHLY_LIMIT_EXCEEDED")
+            monthly_spent = int(monthly_sum_res.scalar_one())
+            if enforce:
+                limits.usage_month_key = month_key
+                limits.monthly_spent_minor = monthly_spent
+
+        if monthly_spent + amount_minor > effective_monthly_limit:
+            reason_codes.append(
+                "KYC_MONTHLY_LIMIT_EXCEEDED"
+                if effective_monthly_limit < limits.monthly_limit_minor
+                and monthly_spent + amount_minor <= limits.monthly_limit_minor
+                else "MONTHLY_LIMIT_EXCEEDED"
+            )
             score = max(score, 90)
             decision = RiskDecision.REJECT
 
@@ -159,16 +212,24 @@ async def evaluate_outgoing_risk(
             if decision != RiskDecision.REJECT:
                 decision = RiskDecision.REVIEW
 
-    # Rule 5: Repeated failed attempts in past 15 minutes
+    # Rule 5: Repeated failed/rejected attempts in past 15 minutes
     if decision not in (RiskDecision.REJECT, RiskDecision.REVIEW):
+        window_15m = now - timedelta(minutes=15)
         fail_res = await session.execute(
             select(func.count(LedgerTransaction.id)).where(
                 LedgerTransaction.initiator_user_id == user_id,
                 LedgerTransaction.status == TransactionStatus.FAILED.value,
-                LedgerTransaction.created_at >= now - timedelta(minutes=15),
+                LedgerTransaction.created_at >= window_15m,
             )
         )
-        recent_fails = int(fail_res.scalar_one())
+        risk_fail_res = await session.execute(
+            select(func.count(RiskAssessment.id)).where(
+                RiskAssessment.user_id == user_id,
+                RiskAssessment.decision.in_([RiskDecision.REJECT.value, RiskDecision.REVIEW.value]),
+                RiskAssessment.created_at >= window_15m,
+            )
+        )
+        recent_fails = int(fail_res.scalar_one()) + int(risk_fail_res.scalar_one())
         if recent_fails >= 5:
             reason_codes.append("REPEATED_RECENT_FAILURES")
             score = max(score, 70)
@@ -204,7 +265,8 @@ async def evaluate_outgoing_risk(
             )
         )
         tx_count, avg_amt = avg_res.one()
-        if int(tx_count) >= 5 and float(avg_amt) > 0 and amount_minor > float(avg_amt) * 5.0:
+        avg_dec = Decimal(str(avg_amt))
+        if int(tx_count) >= 5 and avg_dec > Decimal("0") and Decimal(amount_minor) > avg_dec * Decimal("5"):
             reason_codes.append("UNUSUAL_AMOUNT_ANOMALY")
             score = max(score, 60)
             decision = RiskDecision.REQUIRE_STEP_UP_AUTH
@@ -212,6 +274,10 @@ async def evaluate_outgoing_risk(
     if decision == RiskDecision.REQUIRE_STEP_UP_AUTH and step_up_verified:
         reason_codes.append("STEP_UP_VERIFIED")
         decision = RiskDecision.ALLOW
+
+    if enforce and decision == RiskDecision.ALLOW and limits is not None:
+        limits.daily_spent_minor += amount_minor
+        limits.monthly_spent_minor += amount_minor
 
     if not reason_codes:
         reason_codes.append("ALL_RULES_PASSED")

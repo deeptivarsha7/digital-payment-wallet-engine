@@ -86,7 +86,8 @@ async def acquire_idempotency(
 
     if inserted_id is not None:
         rec = await session.get(IdempotencyRecord, inserted_id)
-        assert rec is not None
+        if rec is None:
+            raise ConflictError("IDEMPOTENCY_CONFLICT", "Idempotency record could not be loaded.")
         return IdempotencyAcquisition(is_new=True, record=rec)
 
     existing_res = await session.execute(

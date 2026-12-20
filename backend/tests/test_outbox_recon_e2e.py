@@ -184,9 +184,20 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
     )
     assert unk_fnd.status_code == 201 and unk_fnd.json()["status"] == "UNKNOWN"
 
+    adm_step = await client.post(
+        "/api/v1/auth/step-up",
+        headers={"Authorization": f"Bearer {u_adm['access_token']}"},
+        json={"password": "StrongPass@123"},
+    )
+    assert adm_step.status_code == 200
+    adm_headers = {
+        "Authorization": f"Bearer {u_adm['access_token']}",
+        "X-Step-Up-Token": adm_step.json()["step_up_token"],
+    }
+
     recon_run = await client.post(
         "/api/v1/admin/reconciliation/run",
-        headers={"Authorization": f"Bearer {u_adm['access_token']}"},
+        headers=adm_headers,
     )
     assert recon_run.status_code == 200
     assert recon_run.json()["status_mismatch_count"] >= 1
@@ -197,13 +208,13 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
     discs = (
         await client.get(
             "/api/v1/admin/reconciliation/discrepancies?resolution_status=OPEN",
-            headers={"Authorization": f"Bearer {u_adm['access_token']}"},
+            headers=adm_headers,
         )
     ).json()["items"]
     assert len(discs) >= 1
     recov = await client.post(
         f"/api/v1/admin/reconciliation/discrepancies/{discs[0]['id']}/resolve",
-        headers={"Authorization": f"Bearer {u_adm['access_token']}"},
+        headers=adm_headers,
         json={"action": "RECOVER", "note": "Verified provider settlement confirmed"},
     )
     assert recov.status_code == 200 and recov.json()["resolution_status"] == "RESOLVED_RECOVERED"
@@ -215,7 +226,7 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
     # Op 10: Admin inspects transfer trace & verifies global zero-sum double-entry invariant!
     trace = await client.get(
         f"/api/v1/admin/transactions/{t1.json()['transaction_id']}",
-        headers={"Authorization": f"Bearer {u_adm['access_token']}"},
+        headers=adm_headers,
     )
     assert trace.status_code == 200
     assert trace.json()["ledger_balance_proof"]["is_balanced"] is True
@@ -224,7 +235,7 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
     overview = (
         await client.get(
             "/api/v1/admin/overview",
-            headers={"Authorization": f"Bearer {u_adm['access_token']}"},
+            headers=adm_headers,
         )
     ).json()
     assert overview["global_ledger_integrity"]["is_zero_sum_balanced"] is True
@@ -256,7 +267,7 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
 
     rev_fail = await client.post(
         f"/api/v1/admin/transactions/{t_spend.json()['transaction_id']}/reverse",
-        headers={"Authorization": f"Bearer {u_adm['access_token']}", "Idempotency-Key": str(uuid.uuid4())},
+        headers={**adm_headers, "Idempotency-Key": str(uuid.uuid4())},
         json={"reason": "Attempt reverse after recipient spent"},
     )
     assert rev_fail.status_code == 409
@@ -282,7 +293,7 @@ async def test_blueprint_section_29_complete_10_operation_end_to_end_scenario(cl
 
     purge_res = await client.post(
         "/api/v1/admin/maintenance/purge-idempotency",
-        headers={"Authorization": f"Bearer {u_adm['access_token']}"},
+        headers=adm_headers,
     )
     assert purge_res.status_code == 200
     assert purge_res.json()["purged_count"] >= 1

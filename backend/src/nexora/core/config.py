@@ -17,7 +17,7 @@ class Settings(BaseSettings):
 
     app_name: str = "NexaPay"
     app_env: str = "development"
-    debug: bool = True
+    debug: bool = False
     api_v1_prefix: str = "/api/v1"
 
     # Database
@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     database_sync_url: str = "postgresql+psycopg://nexora:nexora_dev_pass@localhost:5432/nexora_wallet"
     db_pool_size: int = 20
     db_max_overflow: int = 30
+    db_lock_timeout_ms: int = 3000
+    db_statement_timeout_ms: int = 15000
+    db_idle_in_transaction_timeout_ms: int = 10000
     db_echo: bool = False
 
     # Redis
@@ -38,13 +41,15 @@ class Settings(BaseSettings):
 
     # Security / Auth
     jwt_secret_key: str = "dev-only-change-this-256-bit-nexora-secret-key-for-local-testing-2026"
+    jwt_previous_secret_key: str | None = None
+    jwt_key_id: str = "k1"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 14
     step_up_token_expire_minutes: int = 5
     max_login_attempts: int = 5
     lockout_minutes: int = 15
-    enable_dev_otp_echo: bool = True
+    enable_dev_otp_echo: bool = False
     cookie_secure: bool = False
     mfa_encryption_key: str | None = None
     mfa_previous_encryption_key: str | None = None
@@ -54,12 +59,16 @@ class Settings(BaseSettings):
     standard_idempotency_retention_hours: int = 24
 
     # Provider webhook & simulator
+    enable_provider_simulator: bool | None = None
     provider_webhook_secret: str = "dev-only-provider-webhook-hmac-secret-2026"
     provider_webhook_previous_secret: str | None = None
     provider_simulator_latency_ms: int = 10
     webhook_replay_window_seconds: int = 300
+    max_funding_per_tx_minor: int = 100_000_000
+    require_verified_contact_for_payouts: bool = False
+    limit_timezone: str = "Asia/Kolkata"
 
-    # Rate limits & CORS
+    # Rate limits, proxies, & observability
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:5173",
@@ -69,12 +78,24 @@ class Settings(BaseSettings):
             "http://localhost:3000",
         ]
     )
+    trusted_proxy_cidrs: list[str] = Field(
+        default_factory=lambda: [
+            "127.0.0.1/32",
+            "::1/128",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ]
+    )
+    metrics_token: str | None = None
     rate_limit_per_minute: int = 240
     auth_rate_limit_per_minute: int = 40
     rate_limit_fail_closed_auth: bool = True
     max_request_body_bytes: int = 2 * 1024 * 1024  # 2 MiB
     ws_ticket_ttl_seconds: int = 30
     ws_max_connections_per_user: int = 5
+    ws_idle_timeout_seconds: int = 120
+    ws_max_message_bytes: int = 4096
 
     # Workers & Reconciliation
     outbox_poll_interval_seconds: float = 0.75
@@ -85,17 +106,35 @@ class Settings(BaseSettings):
     reconciliation_window_hours: int | None = 24
     enable_background_workers: bool = True
 
+    @property
+    def is_dev_or_test(self) -> bool:
+        return self.app_env.strip().lower() in {"development", "dev", "local", "test"}
+
+    @property
+    def is_non_dev(self) -> bool:
+        return not self.is_dev_or_test
+
+    @property
+    def is_provider_simulator_enabled(self) -> bool:
+        if self.is_non_dev:
+            return False
+        if self.enable_provider_simulator is not None:
+            return bool(self.enable_provider_simulator)
+        return True
+
     @model_validator(mode="after")
     def _validate_security_posture(self) -> "Settings":
         if len(self.jwt_secret_key) < 32:
             raise ValueError("jwt_secret_key must be at least 32 characters for HS256 signing safety.")
         if len(self.provider_webhook_secret) < 16:
             raise ValueError("provider_webhook_secret must be at least 16 characters.")
-        if self.app_env.lower() == "production":
+        if self.is_non_dev:
             if self.debug:
-                raise ValueError("debug must be False when app_env is 'production'.")
+                raise ValueError("debug must be False outside development/test environments.")
             if self.enable_dev_otp_echo:
-                raise ValueError("enable_dev_otp_echo must be False when app_env is 'production'.")
+                raise ValueError("enable_dev_otp_echo must be False outside development/test environments.")
+            if self.enable_provider_simulator is True:
+                raise ValueError("enable_provider_simulator must be False outside development/test environments.")
             if len(self.provider_webhook_secret) < 32:
                 raise ValueError("provider_webhook_secret must be at least 32 characters in production.")
             if not self.mfa_encryption_key or len(self.mfa_encryption_key) < 32:

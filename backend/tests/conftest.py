@@ -51,15 +51,19 @@ def _port_open(host: str, port: int) -> bool:
 
 
 def _ensure_local_postgres_running() -> subprocess.Popen | None:
-    """Ensure local scratch PostgreSQL 18 test instance on port 55433 is running unless TEST_DATABASE_URL/CI is set."""
+    """Ensure local PostgreSQL 18 instance is running unless TEST_DATABASE_URL/CI is set."""
     if os.getenv("CI") == "true" or os.getenv("TEST_DATABASE_URL"):
         return None
-    pg_bin = r"C:\Program Files\PostgreSQL\18\bin"
+    import shutil
+
+    custom_bin = os.getenv("NEXORA_PG_BIN")
+    pg_exe = shutil.which("postgres")
+    pg_bin = custom_bin or (os.path.dirname(pg_exe) if pg_exe else None) or r"C:\Program Files\PostgreSQL\18\bin"
     pg_sock = os.path.join(tempfile.gettempdir(), "nexora_pg18_pytest")
     os.makedirs(pg_sock, exist_ok=True)
     pg_dir = os.path.join(pg_sock, "pgdata")
     pg_log = os.path.join(pg_sock, "pg_pytest.log")
-    if not os.path.exists(os.path.join(pg_bin, "postgres.exe")):
+    if not os.path.exists(os.path.join(pg_bin, "postgres.exe" if os.name == "nt" else "postgres")):
         return None
 
     proc: subprocess.Popen | None = None

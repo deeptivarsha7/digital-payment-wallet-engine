@@ -6,27 +6,41 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.config import get_settings
 from nexora.core.database import get_db
 from nexora.core.enums import (
     ADMIN_ROLES,
     PRIVILEGED_FINANCE_ROLES,
+    AdminApprovalStatus,
     DiscrepancyResolutionStatus,
     DisputeStatus,
     EntryType,
     OutboxStatus,
     TransactionStatus,
     UserRole,
+    WalletFrozenBy,
 )
-from nexora.core.exceptions import ConflictError, InsufficientFundsError, NotFoundError, ValidationError
+from nexora.core.exceptions import (
+    AuthorizationError,
+    ConflictError,
+    InsufficientFundsError,
+    NotFoundError,
+    RiskRejectedError,
+    ValidationError,
+)
 from nexora.core.money import format_minor
+from nexora.modules.admin.models import AdminApprovalRequest
 from nexora.modules.admin.schemas import (
     AdminUpdateLimitsBody,
+    CreateAdminApprovalBody,
+    DecideAdminApprovalBody,
     ResolveDiscrepancyBody,
     ResolveDisputeBody,
     ReverseTransactionBody,
     ReviewRiskBody,
     ToggleKafkaOutageBody,
     UpdateMerchantStatusBody,
+    UpdateUserKycBody,
     UpdateUserRoleBody,
     UpdateWalletStatusBody,
 )
@@ -51,6 +65,20 @@ from nexora.modules.wallet.models import Wallet
 from nexora.modules.wallet.service import serialize_wallet, update_wallet_limits, update_wallet_status
 
 router = APIRouter(prefix="/admin", tags=["Admin Operations"])
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _require_admin_step_up(auth: AuthContext) -> None:
+    if not auth.step_up_verified:
+        raise RiskRejectedError(
+            code="ADMIN_STEP_UP_REQUIRED",
+            message="Step-up verification is required for privileged administrative actions.",
+            decision="REQUIRE_STEP_UP_AUTH",
+            reason_codes=["ADMIN_STEP_UP_REQUIRED"],
+        )
 
 
 @router.get("/overview")
@@ -174,10 +202,16 @@ async def admin_list_users(
 ):
     stmt = select(User).order_by(User.created_at.desc()).limit(limit)
     if q:
-        term = f"%{q.strip()}%"
+        term = f"%{_escape_like(q.strip())}%"
         stmt = (
             select(User)
-            .where(or_(User.email.ilike(term), User.full_name.ilike(term), User.phone.ilike(term)))
+            .where(
+                or_(
+                    User.email.ilike(term, escape="\\"),
+                    User.full_name.ilike(term, escape="\\"),
+                    User.phone.ilike(term, escape="\\"),
+                )
+            )
             .order_by(User.created_at.desc())
             .limit(limit)
         )
@@ -194,6 +228,7 @@ async def admin_list_users(
                 "full_name": u.full_name,
                 "role": u.role,
                 "status": u.status,
+                "kyc_tier": u.kyc_tier,
                 "email_verified": u.email_verified,
                 "phone_verified": u.phone_verified,
                 "created_at": u.created_at.isoformat(),
@@ -210,9 +245,18 @@ async def admin_update_user_role(
     auth: AuthContext = Depends(require_roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     target = await db.get(User, user_id)
     if target is None:
         raise NotFoundError("USER_NOT_FOUND", "User not found.")
+    if target.id == auth.user.id:
+        raise AuthorizationError("CANNOT_MODIFY_OWN_ROLE", "Administrators cannot elevate or change their own role.")
+    privileged_admins = {UserRole.ADMIN.value, UserRole.SUPER_ADMIN.value}
+    if (body.role.value in privileged_admins or target.role in privileged_admins) and auth.role != UserRole.SUPER_ADMIN:
+        raise AuthorizationError(
+            "SUPER_ADMIN_REQUIRED",
+            "Only SUPER_ADMIN may grant or modify ADMIN and SUPER_ADMIN roles.",
+        )
     prev = {"role": target.role}
     target.role = body.role.value
     await record_audit_log(
@@ -231,6 +275,35 @@ async def admin_update_user_role(
     return {"user_id": str(target.id), "role": target.role}
 
 
+@router.post("/users/{user_id}/kyc")
+async def admin_update_user_kyc(
+    user_id: uuid.UUID,
+    body: UpdateUserKycBody,
+    auth: AuthContext = Depends(require_roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin_step_up(auth)
+    target = await db.get(User, user_id)
+    if target is None:
+        raise NotFoundError("USER_NOT_FOUND", "User not found.")
+    prev = {"kyc_tier": target.kyc_tier}
+    target.kyc_tier = body.kyc_tier.value
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action="USER_KYC_TIER_UPDATED",
+        target_type="USER",
+        target_id=str(target.id),
+        reason=body.reason,
+        previous_state=prev,
+        new_state={"kyc_tier": target.kyc_tier},
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {"user_id": str(target.id), "kyc_tier": target.kyc_tier}
+
+
 @router.post("/wallets/{wallet_id}/status")
 async def admin_update_wallet_status(
     wallet_id: uuid.UUID,
@@ -238,6 +311,7 @@ async def admin_update_wallet_status(
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     wallet = await db.get(Wallet, wallet_id)
     if wallet is None:
         raise NotFoundError("WALLET_NOT_FOUND", "Wallet not found.")
@@ -248,6 +322,7 @@ async def admin_update_wallet_status(
         reason=body.reason,
         actor_user_id=auth.user.id,
         actor_role=auth.user.role,
+        frozen_by=WalletFrozenBy.ADMIN,
     )
     await db.commit()
     return await serialize_wallet(db, wallet)
@@ -260,6 +335,7 @@ async def admin_update_wallet_limits(
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     wallet = await db.get(Wallet, wallet_id)
     if wallet is None:
         raise NotFoundError("WALLET_NOT_FOUND", "Wallet not found.")
@@ -292,12 +368,12 @@ async def admin_list_transactions(
     if tx_type:
         stmt = stmt.where(LedgerTransaction.tx_type == tx_type.upper())
     if q:
-        term = f"%{q.strip()}%"
+        term = f"%{_escape_like(q.strip())}%"
         stmt = stmt.where(
             or_(
-                LedgerTransaction.reference.ilike(term),
-                LedgerTransaction.external_reference.ilike(term),
-                LedgerTransaction.description.ilike(term),
+                LedgerTransaction.reference.ilike(term, escape="\\"),
+                LedgerTransaction.external_reference.ilike(term, escape="\\"),
+                LedgerTransaction.description.ilike(term, escape="\\"),
             )
         )
     res = await db.execute(stmt.order_by(LedgerTransaction.created_at.desc()).limit(limit))
@@ -329,6 +405,7 @@ async def admin_inspect_transaction(
     auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     tx = await db.get(LedgerTransaction, transaction_id)
     if tx is None:
         raise NotFoundError("TRANSACTION_NOT_FOUND", "Transaction not found.")
@@ -347,6 +424,7 @@ async def admin_reverse_transaction(
     Reverse full remaining refundable amount for a posted transaction via compensating entries.
     Rejects cleanly with HTTP 409 if the recipient has already spent the funds and records the attempt.
     """
+    _require_admin_step_up(auth)
     tx = await db.get(LedgerTransaction, transaction_id)
     if tx is None:
         raise NotFoundError("TRANSACTION_NOT_FOUND", "Transaction not found.")
@@ -404,6 +482,7 @@ async def admin_purge_expired_idempotency(
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     purged = await purge_expired_idempotency_records(db)
     await record_audit_log(
         db,
@@ -527,11 +606,13 @@ async def admin_resolve_dispute(
 
     prev_status = dispute.status
     tx = await db.get(LedgerTransaction, dispute.transaction_id)
-    assert tx is not None
+    if tx is None:
+        raise NotFoundError("TRANSACTION_NOT_FOUND", "Disputed transaction not found.")
 
     if body.resolution == DisputeStatus.RESOLVED_REFUNDED.value:
         if auth.role not in PRIVILEGED_FINANCE_ROLES:
             raise ValidationError("FINANCE_ROLE_REQUIRED", "Only finance/admin roles can authorize dispute refunds.")
+        _require_admin_step_up(auth)
         refund_amt = body.refund_amount_minor or (tx.amount_minor - tx.refunded_amount_minor)
         _, ref_payload = await execute_refund(
             db,
@@ -608,6 +689,7 @@ async def admin_update_merchant_status(
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     m = await db.get(Merchant, merchant_id)
     if m is None:
         raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
@@ -633,6 +715,7 @@ async def admin_run_reconciliation(
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     report = await run_reconciliation(db, triggered_by_user_id=auth.user.id)
     await db.commit()
     return report
@@ -703,6 +786,7 @@ async def admin_resolve_discrepancy(
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     result = await resolve_discrepancy(
         db,
         discrepancy_id=discrepancy_id,
@@ -779,6 +863,7 @@ async def admin_list_poison_outbox(
 
 @router.post("/outbox/flush")
 async def admin_flush_outbox(auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES))):
+    _require_admin_step_up(auth)
     return await flush_outbox_batch(limit=100)
 
 
@@ -788,6 +873,7 @@ async def admin_retry_poison_outbox(
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_admin_step_up(auth)
     ev = await db.get(OutboxEvent, event_id)
     if ev is None:
         raise NotFoundError("OUTBOX_EVENT_NOT_FOUND", "Outbox event not found.")
@@ -804,8 +890,162 @@ async def admin_toggle_kafka_outage(
     body: ToggleKafkaOutageBody,
     auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
 ):
+    if get_settings().is_non_dev:
+        raise AuthorizationError(
+            "SIMULATOR_DISABLED_IN_PRODUCTION",
+            "Outbox Kafka outage simulation is disabled in non-development environments.",
+        )
+    _require_admin_step_up(auth)
     outbox_dispatcher.simulate_kafka_outage = body.simulate_outage
     return {"simulate_kafka_outage": outbox_dispatcher.simulate_kafka_outage}
+
+
+@router.get("/approvals")
+async def admin_list_approvals(
+    status: str | None = Query(default=None),
+    auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(AdminApprovalRequest)
+    if status:
+        stmt = stmt.where(AdminApprovalRequest.status == status.upper())
+    res = await db.execute(stmt.order_by(AdminApprovalRequest.created_at.desc()).limit(100))
+    return {
+        "items": [
+            {
+                "id": str(r.id),
+                "action": r.action,
+                "target_type": r.target_type,
+                "target_id": r.target_id,
+                "payload": r.payload_json,
+                "reason": r.reason,
+                "requested_by_user_id": str(r.requested_by_user_id),
+                "approved_by_user_id": str(r.approved_by_user_id) if r.approved_by_user_id else None,
+                "status": r.status,
+                "decision_note": r.decision_note,
+                "created_at": r.created_at.isoformat(),
+                "decided_at": r.decided_at.isoformat() if r.decided_at else None,
+            }
+            for r in res.scalars().all()
+        ]
+    }
+
+
+@router.post("/approvals", status_code=201)
+async def admin_create_approval_request(
+    body: CreateAdminApprovalBody,
+    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Maker submits a sensitive financial/role change request awaiting independent Checker approval."""
+    _require_admin_step_up(auth)
+    req = AdminApprovalRequest(
+        action=body.action,
+        target_type=body.target_type.upper(),
+        target_id=body.target_id,
+        payload_json=body.payload,
+        reason=body.reason.strip(),
+        requested_by_user_id=auth.user.id,
+        status=AdminApprovalStatus.PENDING.value,
+    )
+    db.add(req)
+    await db.flush()
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action="ADMIN_APPROVAL_REQUESTED",
+        target_type="ADMIN_APPROVAL",
+        target_id=str(req.id),
+        reason=req.reason,
+        new_state={"action": req.action, "target_id": req.target_id},
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {"id": str(req.id), "action": req.action, "status": req.status}
+
+
+@router.post("/approvals/{approval_id}/decide")
+async def admin_decide_approval(
+    approval_id: uuid.UUID,
+    body: DecideAdminApprovalBody,
+    auth: AuthContext = Depends(require_roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Checker approves or rejects a dual-control request created by a different admin."""
+    _require_admin_step_up(auth)
+    req = (
+        await db.execute(select(AdminApprovalRequest).where(AdminApprovalRequest.id == approval_id).with_for_update())
+    ).scalar_one_or_none()
+    if req is None:
+        raise NotFoundError("APPROVAL_NOT_FOUND", "Approval request not found.")
+    if req.status != AdminApprovalStatus.PENDING.value:
+        raise ConflictError("APPROVAL_ALREADY_DECIDED", f"Approval is already '{req.status}'.")
+    if req.requested_by_user_id == auth.user.id:
+        raise AuthorizationError("MAKER_CHECKER_SELF_APPROVAL_FORBIDDEN", "Maker cannot approve their own request.")
+
+    now = datetime.now(UTC)
+    req.approved_by_user_id = auth.user.id
+    req.decision_note = body.note.strip()
+    req.decided_at = now
+
+    exec_result: dict | None = None
+    if body.decision == "REJECT":
+        req.status = AdminApprovalStatus.REJECTED.value
+    else:
+        if req.action == "TRANSACTION_REVERSE":
+            tx = await db.get(LedgerTransaction, uuid.UUID(req.target_id))
+            if tx is None:
+                raise NotFoundError("TRANSACTION_NOT_FOUND", "Transaction not found.")
+            remaining = tx.amount_minor - tx.refunded_amount_minor
+            _, exec_result = await execute_refund(
+                db,
+                actor=auth.user,
+                idempotency_key=f"maker-checker-rev-{req.id}",
+                original_transaction_id=tx.id,
+                amount_minor=remaining,
+                reason=f"{req.reason} (Dual-approved: {req.decision_note})",
+            )
+        elif req.action == "WALLET_LIMITS_UPDATE":
+            w = await db.get(Wallet, uuid.UUID(req.target_id))
+            if w is None:
+                raise NotFoundError("WALLET_NOT_FOUND", "Wallet not found.")
+            p = req.payload_json
+            await update_wallet_limits(
+                db,
+                wallet=w,
+                per_transaction_limit_minor=int(p["per_transaction_limit_minor"]),
+                daily_limit_minor=int(p["daily_limit_minor"]),
+                monthly_limit_minor=int(p["monthly_limit_minor"]),
+                require_step_up_above_minor=int(p.get("require_step_up_above_minor", 5_000_000)),
+                actor_user_id=auth.user.id,
+                actor_role=auth.user.role,
+            )
+            exec_result = {"wallet_id": str(w.id), "limits_updated": True}
+        elif req.action == "ROLE_CHANGE":
+            if auth.role != UserRole.SUPER_ADMIN:
+                raise AuthorizationError("SUPER_ADMIN_REQUIRED", "Only SUPER_ADMIN may approve role elevation.")
+            target = await db.get(User, uuid.UUID(req.target_id))
+            if target is None:
+                raise NotFoundError("USER_NOT_FOUND", "User not found.")
+            new_role = UserRole(str(req.payload_json["role"]))
+            target.role = new_role.value
+            exec_result = {"user_id": str(target.id), "role": target.role}
+        req.status = AdminApprovalStatus.EXECUTED.value
+
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.user.role,
+        action=f"ADMIN_APPROVAL_{req.status}",
+        target_type="ADMIN_APPROVAL",
+        target_id=str(req.id),
+        reason=req.decision_note,
+        new_state={"action": req.action, "status": req.status},
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {"id": str(req.id), "status": req.status, "result": exec_result}
 
 
 @router.get("/audit-logs")

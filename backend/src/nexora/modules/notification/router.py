@@ -271,14 +271,23 @@ async def notifications_websocket_endpoint(ws: WebSocket, ticket: str | None = Q
         return
 
     try:
+        loop = asyncio.get_running_loop()
+        last_activity = loop.time()
         await ws.send_json({"type": "CONNECTED", "user_id": user_id})
+        poll_interval = min(30.0, float(max(5, settings.ws_idle_timeout_seconds)))
         while True:
             try:
-                data = await asyncio.wait_for(ws.receive_text(), timeout=30.0)
+                data = await asyncio.wait_for(ws.receive_text(), timeout=poll_interval)
+                if len(data.encode("utf-8")) > settings.ws_max_message_bytes:
+                    await ws.close(code=1009)
+                    break
+                last_activity = loop.time()
                 if data == "ping":
                     await ws.send_text("pong")
             except TimeoutError:
-                pass
+                if loop.time() - last_activity >= settings.ws_idle_timeout_seconds:
+                    await ws.close(code=4408)
+                    break
             if not await _is_ws_session_active(user_uuid, sess_uuid):
                 await ws.close(code=4401)
                 break

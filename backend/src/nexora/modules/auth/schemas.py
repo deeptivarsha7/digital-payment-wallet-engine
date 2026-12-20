@@ -1,4 +1,8 @@
-from pydantic import BaseModel, EmailStr, Field
+import re
+
+from pydantic import BaseModel, EmailStr, Field, field_validator
+
+_E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 
 
 class RegisterRequest(BaseModel):
@@ -9,11 +13,20 @@ class RegisterRequest(BaseModel):
     device_name: str = Field(default="Web Browser", max_length=120)
     currency: str = Field(default="INR", min_length=3, max_length=3)
 
+    @field_validator("phone")
+    @classmethod
+    def _validate_phone(cls, v: str) -> str:
+        compact = re.sub(r"[\s()-]", "", v.strip())
+        if not _E164_RE.match(compact):
+            raise ValueError("Phone number must be a valid E.164 format starting with '+' (e.g. +919876543210).")
+        return compact
+
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
-    totp_code: str | None = Field(default=None, min_length=6, max_length=8)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=12)
+    recovery_code: str | None = Field(default=None, min_length=6, max_length=16)
     device_name: str = Field(default="Web Browser", max_length=120)
 
 
@@ -41,13 +54,19 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class MfaSetupRequest(BaseModel):
+    current_password: str | None = Field(default=None, max_length=128)
+    current_totp_code: str | None = Field(default=None, min_length=6, max_length=12)
+
+
 class MfaVerifyRequest(BaseModel):
-    code: str = Field(min_length=6, max_length=8)
+    code: str = Field(min_length=6, max_length=12)
 
 
 class StepUpRequest(BaseModel):
     password: str | None = None
     totp_code: str | None = None
+    recovery_code: str | None = None
     pin: str | None = None
 
 

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db, get_session_factory, run_with_deadlock_retry
 from nexora.core.enums import ADMIN_ROLES
+from nexora.core.exceptions import AuthorizationError
 from nexora.core.money import format_minor
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.ledger.models import LedgerTransaction
@@ -86,7 +87,8 @@ async def create_refund(
         async with factory() as session:
             try:
                 actor = await session.get(User, auth.user.id)
-                assert actor is not None
+                if actor is None:
+                    raise AuthorizationError("USER_NOT_FOUND", "Authenticated user not found.")
                 code, payload = await execute_refund(
                     session,
                     actor=actor,

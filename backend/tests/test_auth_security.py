@@ -1,5 +1,6 @@
 """Security tests: Auth, Refresh Token Rotation/Reuse, Lockout, MFA, IDOR, RBAC, Forged Webhooks."""
 import asyncio
+import time
 import uuid
 
 import pyotp
@@ -154,7 +155,7 @@ async def test_account_lockout_and_mfa_flow(client: AsyncClient):
         json={
             "email": "mfa.user@nexora.dev",
             "password": "StrongPass@123",
-            "totp_code": pyotp.TOTP(secret).now(),
+            "totp_code": pyotp.TOTP(secret).at(int(time.time()) + 30),
         },
     )
     assert ok_mfa.status_code == 200
@@ -169,7 +170,7 @@ async def test_account_lockout_and_mfa_flow(client: AsyncClient):
         json={
             "email": "mfa.user@nexora.dev",
             "password": "StrongPass@123",
-            "totp_code": pyotp.TOTP(secret).now(),
+            "totp_code": pyotp.TOTP(secret).at(int(time.time()) + 60),
         },
     )
     assert locked.status_code == 403
