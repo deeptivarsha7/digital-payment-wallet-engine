@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.database import get_db, get_session_factory, run_with_deadlock_retry
 from nexora.core.money import format_minor, validate_currency
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.fx.models import FxConversion
 from nexora.modules.fx.rates import DEFAULT_FX_FEE_BPS, get_rate_board
 from nexora.modules.fx.service import create_fx_quote, execute_fx_conversion
@@ -61,7 +62,7 @@ async def generate_fx_quote(
 async def convert_currency(
     body: FxConvertRequest,
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_payment_pin_if_enabled),
 ):
     factory = get_session_factory()
 

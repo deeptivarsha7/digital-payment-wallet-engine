@@ -20,8 +20,10 @@ from nexora.core.enums import (
 )
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.modules.analytics.budget_alerts import evaluate_budget_thresholds
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
 from nexora.modules.ledger.service import (
     LedgerLeg,
@@ -92,6 +94,8 @@ async def list_merchants(
                 "merchant_code": m.merchant_code,
                 "business_name": m.business_name,
                 "category": m.category,
+                "currency": wallet.currency if wallet else "INR",
+                "static_qr_payload": f"nxpay://pay?mc={m.merchant_code}&cu={wallet.currency if wallet else 'INR'}",
                 "status": m.status,
                 "wallet_id": str(m.wallet_id),
                 "owner_user_id": str(m.owner_user_id),
@@ -396,7 +400,7 @@ async def list_merchant_settlements(
 async def pay_merchant(
     body: PayMerchantRequest,
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_payment_pin_if_enabled),
 ):
     factory = get_session_factory()
 
@@ -543,6 +547,12 @@ async def pay_merchant(
                 risk_res.assessment.transaction_id = tx.id
                 if link is not None:
                     link.status = "PAID"
+                await evaluate_budget_thresholds(
+                    session,
+                    user_id=auth.user.id,
+                    currency=spec.code,
+                    category=merchant.category,
+                )
 
                 resp = {
                     "transaction_id": str(tx.id),

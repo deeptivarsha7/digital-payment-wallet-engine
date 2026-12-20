@@ -1,16 +1,18 @@
 import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { CheckCircle2, Download, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Download, KeyRound, Printer, RefreshCw, ShieldCheck } from "lucide-react";
 import { AppLayout } from "../components/Layout";
 import { QrCodeBox } from "../components/QrCodeBox";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApiError, downloadProtectedFile, newIdempotencyKey } from "../services/api";
+import { stepForCurrency } from "../utils/currency";
 import type { ActiveSessionItem, TransactionDetail, TransactionItem } from "../types";
 
 export const TransactionsPage: React.FC = () => {
-  const { wallets } = useAuth();
+  const { wallets, refreshAll } = useAuth();
   const [items, setItems] = useState<TransactionItem[]>([]);
+  const [walletFilter, setWalletFilter] = useState("");
   const [q, setQ] = useState("");
   const [txType, setTxType] = useState("");
   const [status, setStatus] = useState("");
@@ -19,6 +21,7 @@ export const TransactionsPage: React.FC = () => {
 
   const load = (targetOffset = offset) => {
     const params = new URLSearchParams({ limit: String(pageSize), offset: String(targetOffset) });
+    if (walletFilter) params.set("wallet_id", walletFilter);
     if (q.trim()) params.set("q", q.trim());
     if (txType) params.set("tx_type", txType);
     if (status) params.set("status", status);
@@ -29,24 +32,36 @@ export const TransactionsPage: React.FC = () => {
   useEffect(() => {
     setOffset(0);
     load(0);
-  }, [txType, status]);
+  }, [walletFilter, txType, status]);
+
+  const exportWalletId = walletFilter || wallets[0]?.id || "";
 
   return (
-    <AppLayout title="Transaction History & Statements" subtitle="Searchable payment history with downloadable CSV and PDF statements">
+    <AppLayout title="Transaction History & Statements" subtitle="Searchable payment history with per-wallet CSV, JSON, and PDF statements">
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", flex: 1 }}>
-            <input className="input" style={{ maxWidth: 260 }} placeholder="Search reference or description..." value={q} onChange={(e) => setQ(e.target.value)} />
-            <select className="select" style={{ maxWidth: 180 }} value={txType} onChange={(e) => setTxType(e.target.value)}>
+            <input className="input" style={{ maxWidth: 220 }} placeholder="Search reference or description..." value={q} onChange={(e) => setQ(e.target.value)} />
+            <select className="select" style={{ maxWidth: 190 }} value={walletFilter} onChange={(e) => setWalletFilter(e.target.value)}>
+              <option value="">All Wallets</option>
+              {wallets.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.currency} · {w.label}
+                </option>
+              ))}
+            </select>
+            <select className="select" style={{ maxWidth: 170 }} value={txType} onChange={(e) => setTxType(e.target.value)}>
               <option value="">All Types</option>
               <option value="FUNDING">FUNDING</option>
               <option value="TRANSFER">TRANSFER</option>
               <option value="WITHDRAWAL">WITHDRAWAL</option>
               <option value="MERCHANT_PAYMENT">MERCHANT_PAYMENT</option>
+              <option value="FX_SELL">FX_SELL</option>
+              <option value="FX_BUY">FX_BUY</option>
               <option value="REFUND">REFUND</option>
               <option value="MERCHANT_SETTLEMENT">MERCHANT_SETTLEMENT</option>
             </select>
-            <select className="select" style={{ maxWidth: 180 }} value={status} onChange={(e) => setStatus(e.target.value)}>
+            <select className="select" style={{ maxWidth: 165 }} value={status} onChange={(e) => setStatus(e.target.value)}>
               <option value="">All Statuses</option>
               <option value="SUCCEEDED">SUCCEEDED</option>
               <option value="PENDING">PENDING</option>
@@ -70,19 +85,19 @@ export const TransactionsPage: React.FC = () => {
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               className="btn btn-secondary"
-              onClick={() => downloadProtectedFile(`/statements?format=json${wallets[0] ? `&wallet_id=${wallets[0].id}` : ""}`, "nexapay-statement.json")}
+              onClick={() => downloadProtectedFile(`/statements?format=json${exportWalletId ? `&wallet_id=${exportWalletId}` : ""}`, "nexapay-statement.json")}
             >
               <Download size={14} /> JSON
             </button>
             <button
               className="btn btn-secondary"
-              onClick={() => downloadProtectedFile(`/statements?format=csv${wallets[0] ? `&wallet_id=${wallets[0].id}` : ""}`, "nexapay-statement.csv")}
+              onClick={() => downloadProtectedFile(`/statements?format=csv${exportWalletId ? `&wallet_id=${exportWalletId}` : ""}`, "nexapay-statement.csv")}
             >
               <Download size={14} /> CSV Statement
             </button>
             <button
               className="btn btn-primary"
-              onClick={() => downloadProtectedFile(`/statements?format=pdf${wallets[0] ? `&wallet_id=${wallets[0].id}` : ""}`, "nexapay-statement.pdf")}
+              onClick={() => downloadProtectedFile(`/statements?format=pdf${exportWalletId ? `&wallet_id=${exportWalletId}` : ""}`, "nexapay-statement.pdf")}
             >
               <Download size={14} /> PDF Statement
             </button>
@@ -115,7 +130,26 @@ export const TransactionsPage: React.FC = () => {
                   <td>{tx.tx_type}</td>
                   <td><span className="badge badge-neutral">{tx.category}</span></td>
                   <td style={{ color: "var(--text-secondary)" }}>{tx.description || "-"}</td>
-                  <td><StatusBadge status={tx.status} /></td>
+                  <td>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <StatusBadge status={tx.status} />
+                      {["PENDING", "PROCESSING", "UNKNOWN"].includes(tx.status) && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: "2px 7px", fontSize: 11 }}
+                          title="Sync provider settlement status"
+                          onClick={async () => {
+                            await apiRequest(`/transactions/${tx.id}/sync-status`, { method: "POST" });
+                            load(offset);
+                            await refreshAll();
+                          }}
+                        >
+                          <RefreshCw size={11} /> Sync
+                        </button>
+                      )}
+                    </div>
+                  </td>
                   <td className="tabular" style={{ textAlign: "right", fontWeight: 700, color: tx.direction === "INCOMING" ? "var(--color-success)" : undefined }}>
                     {tx.direction === "INCOMING" ? "+" : tx.direction === "OUTGOING" ? "-" : ""}
                     {tx.amount_formatted}
@@ -162,9 +196,11 @@ export const TransactionsPage: React.FC = () => {
 
 export const TransactionDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
+  const { refreshAll } = useAuth();
   const [detail, setDetail] = useState<TransactionDetail | null>(null);
   const [disputeReason, setDisputeReason] = useState("UNAUTHORIZED_OR_ERROR");
   const [disputeDesc, setDisputeDesc] = useState("");
+  const [syncing, setSyncing] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -175,6 +211,21 @@ export const TransactionDetailPage: React.FC = () => {
       .catch((e) => setErr(e instanceof ApiError ? e.message : "Failed to load transaction."));
   };
   useEffect(load, [id]);
+
+  const syncNow = async () => {
+    if (!id) return;
+    setSyncing(true);
+    setErr(null);
+    try {
+      const refreshed = await apiRequest<TransactionDetail>(`/transactions/${id}/sync-status`, { method: "POST" });
+      setDetail(refreshed);
+      await refreshAll();
+    } catch (e2) {
+      setErr(e2 instanceof ApiError ? e2.message : "Sync failed.");
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const raiseDispute = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -205,7 +256,7 @@ export const TransactionDetailPage: React.FC = () => {
               <div>
                 <div className="mono" style={{ fontSize: 13, color: "#93c5fd" }}>{detail.reference}</div>
                 <h2 className="tabular" style={{ margin: "6px 0", fontSize: 32, color: "#ffffff" }}>{detail.amount_formatted}</h2>
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                   <StatusBadge status={detail.status} />
                   <span className="badge badge-neutral">{detail.tx_type}</span>
                   {detail.ledger_balance_proof.is_balanced && (
@@ -215,7 +266,15 @@ export const TransactionDetailPage: React.FC = () => {
                   )}
                 </div>
               </div>
-              <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+              <div className="no-print" style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+                {["PENDING", "PROCESSING", "UNKNOWN"].includes(detail.status) && (
+                  <button type="button" className="btn btn-amber" disabled={syncing} onClick={syncNow}>
+                    <RefreshCw size={14} /> {syncing ? "Syncing..." : "Check Status"}
+                  </button>
+                )}
+                <button type="button" className="btn btn-secondary" onClick={() => window.print()}>
+                  <Printer size={15} /> Print
+                </button>
                 <button
                   className="btn btn-secondary"
                   onClick={() => downloadProtectedFile(`/transactions/${detail.id}/receipt?format=json`, `receipt-${detail.reference}.json`)}
@@ -233,7 +292,7 @@ export const TransactionDetailPage: React.FC = () => {
             <div className="grid-4" style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid rgba(255,255,255,0.12)", fontSize: 12.5 }}>
               <div>
                 <span style={{ color: "#94a3b8" }}>CATEGORY / FEE</span>
-                <div style={{ fontWeight: 600 }}>{detail.category} · Fee {detail.fee_minor}</div>
+                <div style={{ fontWeight: 600 }}>{detail.category} · Fee {detail.fee_formatted || detail.fee_minor}</div>
               </div>
               <div>
                 <span style={{ color: "#94a3b8" }}>EXTERNAL PROVIDER REF</span>
@@ -246,7 +305,7 @@ export const TransactionDetailPage: React.FC = () => {
               <div>
                 <span style={{ color: "#94a3b8" }}>REFUNDED / LINKED REF</span>
                 <div className="tabular">
-                  {detail.refunded_amount_minor} minor ({detail.refunds.length} refunds / {detail.disputes.length} disputes)
+                  {detail.refunded_amount_formatted || `${detail.refunded_amount_minor} minor`} ({detail.refunds.length} refunds / {detail.disputes.length} disputes)
                   {detail.related_transaction_id && detail.related_transaction_reference && (
                     <div>
                       <Link to={`/transactions/${detail.related_transaction_id}`} className="mono" style={{ color: "#93c5fd", textDecoration: "underline" }}>
@@ -342,6 +401,7 @@ export const TransactionDetailPage: React.FC = () => {
 export const RefundsPage: React.FC = () => {
   const { refreshAll } = useAuth();
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  const [recentTxs, setRecentTxs] = useState<TransactionItem[]>([]);
   const [txId, setTxId] = useState("");
   const [amount, setAmount] = useState("200");
   const [reason, setReason] = useState("Customer return");
@@ -352,15 +412,29 @@ export const RefundsPage: React.FC = () => {
     apiRequest<{ items: Array<Record<string, unknown>> }>("/refunds")
       .then((r) => setItems(r.items))
       .catch(() => {});
+    apiRequest<{ items: TransactionItem[] }>("/transactions?limit=30")
+      .then((r) =>
+        setRecentTxs(
+          r.items.filter(
+            (t) =>
+              ["MERCHANT_PAYMENT", "TRANSFER"].includes(t.tx_type) &&
+              ["SUCCEEDED", "PARTIALLY_REFUNDED"].includes(t.status)
+          )
+        )
+      )
+      .catch(() => {});
   };
   useEffect(load, []);
+
+  const matchedTx = recentTxs.find((t) => t.id === txId.trim());
+  const refundCurrency = matchedTx?.currency || "INR";
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
     setMsg(null);
     try {
-      const minor = parseMajorToMinorStrict(amount, "INR");
+      const minor = parseMajorToMinorStrict(amount, refundCurrency);
       const res = await apiRequest<Record<string, unknown>>("/refunds", {
         method: "POST",
         idempotencyKey: newIdempotencyKey(),
@@ -378,17 +452,38 @@ export const RefundsPage: React.FC = () => {
     <AppLayout title="Refunds & Compensating Reversals" subtitle="Full and multiple partial refunds backed by immutable compensating entries">
       {msg && <div className="alert alert-success">{msg}</div>}
       {err && <div className="alert alert-error">{err}</div>}
-      <div className="grid-2">
+      <div className="grid-2" style={{ alignItems: "start" }}>
         <div className="card">
           <h3 style={{ margin: "0 0 12px" }}>Issue Partial or Full Refund</h3>
           <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {recentTxs.length > 0 && (
+              <div>
+                <label className="field-label">Select Eligible Transaction</label>
+                <select className="select" value={matchedTx ? matchedTx.id : ""} onChange={(e) => setTxId(e.target.value)}>
+                  <option value="">-- Choose a recent payment or paste UUID below --</option>
+                  {recentTxs.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.reference} · {t.amount_formatted} · {t.description || t.tx_type}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="field-label">Original Transaction UUID</label>
               <input className="input mono" required placeholder="Paste transaction_id UUID" value={txId} onChange={(e) => setTxId(e.target.value)} />
             </div>
             <div>
-              <label className="field-label">Refund Amount (INR)</label>
-              <input className="input tabular" type="number" step="0.01" min="0.01" required value={amount} onChange={(e) => setAmount(e.target.value)} />
+              <label className="field-label">Refund Amount ({refundCurrency})</label>
+              <input
+                className="input tabular"
+                type="number"
+                step={stepForCurrency(refundCurrency)}
+                min={stepForCurrency(refundCurrency)}
+                required
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+              />
             </div>
             <div>
               <label className="field-label">Reason</label>
@@ -399,16 +494,20 @@ export const RefundsPage: React.FC = () => {
         </div>
         <div className="card">
           <h3 style={{ margin: "0 0 12px" }}>Refund History</h3>
-          {items.map((r) => (
-            <div key={String(r.id)} style={{ padding: 10, borderBottom: "1px solid var(--border-subtle)" }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span className="mono" style={{ color: "var(--text-accent)", fontWeight: 600 }}>{String(r.reference)}</span>
-                <StatusBadge status={String(r.status)} />
+          {items.length === 0 ? (
+            <div className="surface-inset" style={{ padding: 14, color: "var(--text-muted)", fontSize: 13 }}>No refunds issued yet.</div>
+          ) : (
+            items.map((r) => (
+              <div key={String(r.id)} style={{ padding: 10, borderBottom: "1px solid var(--border-subtle)" }}>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span className="mono" style={{ color: "var(--text-accent)", fontWeight: 600 }}>{String(r.reference)}</span>
+                  <StatusBadge status={String(r.status)} />
+                </div>
+                <div className="tabular" style={{ fontWeight: 700 }}>{String(r.amount_formatted)}</div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{String(r.reason)}</div>
               </div>
-              <div className="tabular" style={{ fontWeight: 700 }}>{String(r.amount_formatted)}</div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{String(r.reason)}</div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </div>
     </AppLayout>
@@ -416,14 +515,17 @@ export const RefundsPage: React.FC = () => {
 };
 
 export const RecurringPage: React.FC = () => {
-  const { refreshAll } = useAuth();
+  const { wallets, refreshAll } = useAuth();
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  const [walletId, setWalletId] = useState("");
   const [recipientEmail, setRecipientEmail] = useState("");
   const [amount, setAmount] = useState("250");
   const [frequency, setFrequency] = useState("MONTHLY");
   const [startNow, setStartNow] = useState(true);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const selectedWallet = wallets.find((w) => w.id === walletId) || wallets[0];
 
   const load = () => {
     apiRequest<{ items: Array<Record<string, unknown>> }>("/recurring-payments")
@@ -434,16 +536,18 @@ export const RecurringPage: React.FC = () => {
 
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedWallet) return;
     setErr(null);
     setMsg(null);
     try {
-      const minor = parseMajorToMinorStrict(amount, "INR");
+      const minor = parseMajorToMinorStrict(amount, selectedWallet.currency);
       await apiRequest("/recurring-payments", {
         method: "POST",
         body: {
-          recipient_email: recipientEmail,
+          recipient_identifier: recipientEmail.trim(),
+          source_wallet_id: selectedWallet.id,
           amount_minor: minor,
-          currency: "INR",
+          currency: selectedWallet.currency,
           frequency,
           start_immediately: startNow,
         },
@@ -462,28 +566,45 @@ export const RecurringPage: React.FC = () => {
   };
 
   return (
-    <AppLayout title="Recurring Payments" subtitle="Automate scheduled transfers with duplicate-cycle protection">
+    <AppLayout title="Recurring Payments & Autopay" subtitle="Automate scheduled multi-currency transfers with duplicate-cycle & failure protection">
       {msg && <div className="alert alert-success">{msg}</div>}
       {err && <div className="alert alert-error">{err}</div>}
-      <div className="grid-2">
+      <div className="grid-2" style={{ alignItems: "start" }}>
         <div className="card">
           <h3 style={{ margin: "0 0 12px" }}>Schedule Recurring Transfer</h3>
           <form onSubmit={create} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
-              <label className="field-label">Recipient Email</label>
+              <label className="field-label">Recipient (@handle, Phone, or Email)</label>
               <input
                 className="input"
-                type="email"
+                type="text"
                 required
-                placeholder="recipient@example.com"
+                placeholder="@diya or recipient@example.com"
                 value={recipientEmail}
                 onChange={(e) => setRecipientEmail(e.target.value)}
               />
             </div>
+            <div>
+              <label className="field-label">Source Wallet</label>
+              <select className="select" value={selectedWallet?.id || ""} onChange={(e) => setWalletId(e.target.value)}>
+                {wallets.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.currency} · {w.label} ({w.available_formatted})
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="grid-2">
               <div>
-                <label className="field-label">Amount (INR)</label>
-                <input className="input tabular" type="number" min="1" value={amount} onChange={(e) => setAmount(e.target.value)} />
+                <label className="field-label">Amount ({selectedWallet?.currency || "INR"})</label>
+                <input
+                  className="input tabular"
+                  type="number"
+                  step={stepForCurrency(selectedWallet?.currency || "INR")}
+                  min={stepForCurrency(selectedWallet?.currency || "INR")}
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                />
               </div>
               <div>
                 <label className="field-label">Frequency</label>
@@ -503,22 +624,31 @@ export const RecurringPage: React.FC = () => {
         </div>
         <div className="card">
           <h3 style={{ margin: "0 0 12px" }}>Scheduled Transfers</h3>
-          {items.map((r) => (
-            <div key={String(r.id)} style={{ padding: 12, borderBottom: "1px solid var(--border-subtle)" }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <strong>{String(r.recipient_name || r.recipient_email)}</strong>
-                <StatusBadge status={String(r.status)} />
+          {items.length === 0 ? (
+            <div className="surface-inset" style={{ padding: 14, color: "var(--text-muted)", fontSize: 13 }}>No autopay schedules yet.</div>
+          ) : (
+            items.map((r) => (
+              <div key={String(r.id)} style={{ padding: 12, borderBottom: "1px solid var(--border-subtle)" }}>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <strong>{String(r.recipient_name || r.recipient_email)}</strong>
+                  <StatusBadge status={String(r.status)} />
+                </div>
+                <div className="tabular" style={{ fontSize: 15, fontWeight: 700, margin: "4px 0" }}>
+                  {String(r.amount_formatted)} · {String(r.frequency)} (Runs: {String(r.execution_count)})
+                </div>
+                {Boolean(r.last_error) && (
+                  <div className="alert alert-warning" style={{ padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>
+                    Autopay notice ({Number(r.consecutive_failures || 0)}/3 fails): {String(r.last_error)}
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 8 }}>
+                  {r.status === "ACTIVE" && <button className="btn btn-secondary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => act(String(r.id), "pause")}>Pause</button>}
+                  {r.status === "PAUSED" && <button className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => act(String(r.id), "resume")}>Resume</button>}
+                  {r.status !== "CANCELLED" && <button className="btn btn-danger" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => act(String(r.id), "cancel")}>Cancel</button>}
+                </div>
               </div>
-              <div className="tabular" style={{ fontSize: 15, fontWeight: 700, margin: "4px 0" }}>
-                {String(r.amount_formatted)} · {String(r.frequency)} (Runs: {String(r.execution_count)})
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                {r.status === "ACTIVE" && <button className="btn btn-secondary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => act(String(r.id), "pause")}>Pause</button>}
-                {r.status === "PAUSED" && <button className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => act(String(r.id), "resume")}>Resume</button>}
-                {r.status !== "CANCELLED" && <button className="btn btn-danger" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => act(String(r.id), "cancel")}>Cancel</button>}
-              </div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </div>
     </AppLayout>
@@ -607,7 +737,11 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
   const [totpCode, setTotpCode] = useState("");
   const [curPwd, setCurPwd] = useState("");
   const [newPwd, setNewPwd] = useState("");
+  const [pinValue, setPinValue] = useState("");
+  const [pinConfirmAuth, setPinConfirmAuth] = useState("");
+  const [pinRequire, setPinRequire] = useState(true);
   const [fullName, setFullName] = useState(user?.full_name || "");
+  const [payHandle, setPayHandle] = useState(user?.pay_handle || "");
   const [otpInput, setOtpInput] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -618,6 +752,13 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
       .catch(() => {});
   };
   useEffect(loadSessions, []);
+
+  useEffect(() => {
+    if (user) {
+      setFullName(user.full_name);
+      setPayHandle(user.pay_handle || "");
+    }
+  }, [user]);
 
   const setupMfa = async () => {
     const r = await apiRequest<{ secret: string }>("/auth/mfa/setup", { method: "POST" });
@@ -641,7 +782,7 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
     setErr(null);
     try {
       await apiRequest("/auth/change-password", { method: "POST", body: { current_password: curPwd, new_password: newPwd } });
-      setMsg("Password changed.");
+      setMsg("Password changed and other device sessions revoked.");
       setCurPwd("");
       setNewPwd("");
     } catch (e2) {
@@ -649,28 +790,66 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
     }
   };
 
+  const savePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    setMsg(null);
+    try {
+      await apiRequest("/auth/pin/setup", {
+        method: "POST",
+        body: {
+          pin: pinValue.trim(),
+          current_password: pinConfirmAuth,
+          enable_for_payments: pinRequire,
+        },
+      });
+      setPinValue("");
+      setPinConfirmAuth("");
+      await refreshAll();
+      setMsg("Wallet Transaction PIN updated.");
+    } catch (e2) {
+      setErr(e2 instanceof ApiError ? e2.message : "Could not save Transaction PIN.");
+    }
+  };
+
   const devOtps = sessionStorage.getItem("nexora_dev_otps");
 
   return (
-    <AppLayout title={mode === "security" ? "Security & Devices" : "Profile & Verification"} subtitle="Manage your password, 2FA authenticator, contact verification, and active sessions">
+    <AppLayout title={mode === "security" ? "Security & Devices" : "Profile & Verification"} subtitle="Manage your @handle, Transaction PIN, 2FA authenticator, contact verification, and active sessions">
       {msg && <div className="alert alert-success">{msg}</div>}
       {err && <div className="alert alert-error">{err}</div>}
       {mode === "profile" ? (
-        <div className="grid-2">
+        <div className="grid-2" style={{ alignItems: "start" }}>
           <div className="card">
-            <h3 style={{ margin: "0 0 12px" }}>Personal Information</h3>
+            <h3 style={{ margin: "0 0 12px" }}>Personal Information &amp; Pay Handle</h3>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                await apiRequest("/users/me", { method: "PATCH", body: { full_name: fullName } });
-                await refreshAll();
-                setMsg("Profile updated.");
+                setErr(null);
+                setMsg(null);
+                try {
+                  await apiRequest("/users/me", {
+                    method: "PATCH",
+                    body: {
+                      full_name: fullName,
+                      pay_handle: payHandle.trim() || undefined,
+                    },
+                  });
+                  await refreshAll();
+                  setMsg("Profile and @handle updated.");
+                } catch (e2) {
+                  setErr(e2 instanceof ApiError ? e2.message : "Profile update failed.");
+                }
               }}
               style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
               <div>
                 <label className="field-label">Full Name</label>
                 <input className="input" value={fullName} onChange={(e) => setFullName(e.target.value)} />
+              </div>
+              <div>
+                <label className="field-label">NexaPay Handle (@username for instant transfers &amp; QR)</label>
+                <input className="input mono" placeholder="e.g. aarav.sharma" value={payHandle} onChange={(e) => setPayHandle(e.target.value)} />
               </div>
               <div>
                 <label className="field-label">Email</label>
@@ -748,9 +927,82 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
           </div>
         </div>
       ) : (
-        <div className="grid-2">
-          <div className="card">
-            <h3 style={{ margin: "0 0 12px" }}>Two-Factor Authentication (TOTP) & Password</h3>
+        <div className="grid-2" style={{ alignItems: "start" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            <div className="card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <KeyRound size={18} color="#2563eb" />
+                  <h3 style={{ margin: 0 }}>Wallet Transaction PIN</h3>
+                </div>
+                <StatusBadge status={user?.has_transaction_pin ? (user?.require_pin_on_payments ? "PIN_REQUIRED" : "PIN_SET") : "PIN_NOT_SET"} />
+              </div>
+              <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 0 }}>
+                Authorize outgoing transfers, merchant payments, FX swaps, and bank payouts with a fast 4–6 digit Wallet PIN.
+              </p>
+              <form onSubmit={savePin} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="grid-2">
+                  <input
+                    className="input mono"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    placeholder="New 4-6 digit PIN"
+                    value={pinValue}
+                    onChange={(e) => setPinValue(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  />
+                  <input
+                    className="input"
+                    type="password"
+                    required
+                    placeholder="Account password to authorize"
+                    value={pinConfirmAuth}
+                    onChange={(e) => setPinConfirmAuth(e.target.value)}
+                  />
+                </div>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                  <input type="checkbox" checked={pinRequire} onChange={(e) => setPinRequire(e.target.checked)} />
+                  Require Transaction PIN for every outgoing payment
+                </label>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button className="btn btn-primary" type="submit">
+                    {user?.has_transaction_pin ? "Update Transaction PIN" : "Set Transaction PIN"}
+                  </button>
+                  {user?.has_transaction_pin && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={async () => {
+                        if (!pinConfirmAuth) {
+                          setErr("Enter your account password above to toggle payment PIN enforcement.");
+                          return;
+                        }
+                        try {
+                          await apiRequest("/auth/pin/toggle", {
+                            method: "POST",
+                            body: {
+                              require_pin_on_payments: !user.require_pin_on_payments,
+                              password: pinConfirmAuth,
+                            },
+                          });
+                          setPinConfirmAuth("");
+                          await refreshAll();
+                          setMsg(`Payment PIN enforcement ${!user.require_pin_on_payments ? "enabled" : "disabled"}.`);
+                        } catch (e2) {
+                          setErr(e2 instanceof ApiError ? e2.message : "Toggle failed.");
+                        }
+                      }}
+                    >
+                      {user.require_pin_on_payments ? "Disable Payment PIN Prompt" : "Enable Payment PIN Prompt"}
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
+
+            <div className="card">
+              <h3 style={{ margin: "0 0 12px" }}>Two-Factor Authentication (TOTP) &amp; Password</h3>
             <div style={{ marginBottom: 16 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
                 <ShieldCheck size={18} color="#047857" />
@@ -803,6 +1055,7 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
               <input className="input" type="password" required minLength={8} placeholder="New Password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} />
               <button className="btn btn-secondary" type="submit">Update Password</button>
             </form>
+          </div>
           </div>
 
           <div className="card">

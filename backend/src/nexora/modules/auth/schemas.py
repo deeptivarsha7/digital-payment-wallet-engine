@@ -48,3 +48,17 @@ class MfaVerifyRequest(BaseModel):
 class StepUpRequest(BaseModel):
     password: str | None = None
     totp_code: str | None = None
+    pin: str | None = None
+
+
+class SetupPinRequest(BaseModel):
+    pin: str = Field(min_length=4, max_length=6)
+    current_password: str | None = Field(default=None, max_length=128)
+    current_pin: str | None = Field(default=None, max_length=6)
+    enable_for_payments: bool = True
+
+
+class TogglePinRequirementRequest(BaseModel):
+    require_pin_on_payments: bool
+    pin: str | None = Field(default=None, max_length=6)
+    password: str | None = Field(default=None, max_length=128)

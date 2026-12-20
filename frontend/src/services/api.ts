@@ -93,37 +93,85 @@ export async function apiRequest<T>(
     body?: unknown;
     idempotencyKey?: string;
     stepUpToken?: string;
+    transactionPin?: string;
+    timeoutMs?: number;
     skipAuth?: boolean;
   } = {}
 ): Promise<T> {
-  const { method = "GET", body, idempotencyKey, stepUpToken, skipAuth = false } = options;
+  const {
+    method = "GET",
+    body,
+    idempotencyKey,
+    stepUpToken,
+    transactionPin,
+    timeoutMs = 20_000,
+    skipAuth = false,
+  } = options;
+
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    throw new ApiError(
+      0,
+      "NETWORK_OFFLINE",
+      idempotencyKey
+        ? "You are offline. Keep this duplicate-protection key and retry once connected to avoid duplicate charges."
+        : "You appear to be offline. Reconnect to the internet and try again."
+    );
+  }
 
   const buildHeaders = (token: string | null): HeadersInit => {
     const h: Record<string, string> = { "Content-Type": "application/json" };
     if (!skipAuth && token) h["Authorization"] = `Bearer ${token}`;
     if (idempotencyKey) h["Idempotency-Key"] = idempotencyKey;
     if (stepUpToken) h["X-Step-Up-Token"] = stepUpToken;
+    if (transactionPin) h["X-Transaction-PIN"] = transactionPin;
     const csrf = getCookieValue(CSRF_COOKIE_NAME);
     if (csrf) h["X-CSRF-Token"] = csrf;
     return h;
   };
 
-  let resp = await fetch(`${API_BASE}${path}`, {
-    method,
-    credentials: "include",
-    headers: buildHeaders(inMemoryAccessToken),
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  const executeFetch = async (token: string | null): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(`${API_BASE}${path}`, {
+        method,
+        credentials: "include",
+        headers: buildHeaders(token),
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new ApiError(
+          408,
+          "REQUEST_TIMEOUT",
+          idempotencyKey
+            ? "Request timed out. Retry safely with the same key — NexaPay protects against double charges."
+            : "Request timed out. Please try again."
+        );
+      }
+      throw new ApiError(
+        0,
+        "NETWORK_ERROR",
+        idempotencyKey
+          ? "Network interrupted. Retry safely with the same key to confirm without double-charging."
+          : "Network error communicating with NexaPay API."
+      );
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  let resp = await executeFetch(inMemoryAccessToken);
+  if (method === "GET" && (resp.status === 502 || resp.status === 503 || resp.status === 504)) {
+    await new Promise((r) => window.setTimeout(r, 350));
+    resp = await executeFetch(inMemoryAccessToken);
+  }
 
   if (resp.status === 401 && !skipAuth) {
     const newAccess = await attemptTokenRefresh();
     if (newAccess) {
-      resp = await fetch(`${API_BASE}${path}`, {
-        method,
-        credentials: "include",
-        headers: buildHeaders(newAccess),
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      });
+      resp = await executeFetch(newAccess);
     }
   }
 

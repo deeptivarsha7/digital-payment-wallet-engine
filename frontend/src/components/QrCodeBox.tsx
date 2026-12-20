@@ -1,13 +1,22 @@
 import React, { useEffect, useState } from "react";
+import { Download } from "lucide-react";
 import QRCode from "qrcode";
 
 interface QrCodeBoxProps {
   value: string;
   size?: number;
   caption?: string;
+  allowDownload?: boolean;
+  downloadName?: string;
 }
 
-export const QrCodeBox: React.FC<QrCodeBoxProps> = ({ value, size = 160, caption }) => {
+export const QrCodeBox: React.FC<QrCodeBoxProps> = ({
+  value,
+  size = 160,
+  caption,
+  allowDownload = false,
+  downloadName = "nexapay-qr.png",
+}) => {
   const [dataUrl, setDataUrl] = useState<string | null>(null);
 
   useEffect(() => {
@@ -58,6 +67,16 @@ export const QrCodeBox: React.FC<QrCodeBoxProps> = ({ value, size = 160, caption
       </div>
       {caption && (
         <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>{caption}</span>
+      )}
+      {allowDownload && dataUrl && (
+        <a
+          href={dataUrl}
+          download={downloadName}
+          className="btn btn-secondary"
+          style={{ padding: "4px 10px", fontSize: 11.5 }}
+        >
+          <Download size={12} /> Save PNG
+        </a>
       )}
     </div>
   );

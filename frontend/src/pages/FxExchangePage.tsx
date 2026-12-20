@@ -89,7 +89,7 @@ export const FxExchangePage: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [srcWallet?.id, dstWallet?.id, amount]);
 
-  const executeConversion = async (stepUpToken?: string) => {
+  const executeConversion = async (authOpts: { stepUpToken?: string; transactionPin?: string } = {}) => {
     if (!srcWallet || !dstWallet) return;
     setErr(null);
     setMsg(null);
@@ -99,7 +99,8 @@ export const FxExchangePage: React.FC = () => {
       const res = await apiRequest<Record<string, unknown>>("/fx/convert", {
         method: "POST",
         idempotencyKey: idemKey,
-        stepUpToken,
+        stepUpToken: authOpts.stepUpToken,
+        transactionPin: authOpts.transactionPin,
         body: {
           source_wallet_id: srcWallet.id,
           destination_wallet_id: dstWallet.id,
@@ -384,7 +385,11 @@ export const FxExchangePage: React.FC = () => {
         onClose={() => setStepUpOpen(false)}
         onVerified={(tok) => {
           setStepUpOpen(false);
-          void executeConversion(tok);
+          void executeConversion({ stepUpToken: tok });
+        }}
+        onPinSubmitted={(pin) => {
+          setStepUpOpen(false);
+          void executeConversion({ transactionPin: pin });
         }}
       />
     </AppLayout>

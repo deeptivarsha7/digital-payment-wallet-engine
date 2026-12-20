@@ -39,6 +39,12 @@ test.describe("NexaPay end-to-end browser workflows", () => {
     await expect(page.getByText("Multi-Currency Net Worth")).toBeVisible();
     await expect(page.locator('svg[aria-label="14 day cashflow chart"]')).toBeVisible();
 
+    // Open My Receive QR Modal & verify crisp scannable QR PNG
+    await page.getByRole("button", { name: "My QR" }).first().click();
+    await expect(page.getByText("My NexaPay Receive QR")).toBeVisible();
+    await expect(page.locator('img[alt^="Pay "]')).toHaveAttribute("src", /^data:image\/png;base64,/);
+    await page.getByRole("button", { name: "Close Receive QR" }).click();
+
     // Verify access/refresh tokens are NEVER written to localStorage
     const lsLen = await page.evaluate(() => window.localStorage.length);
     expect(lsLen).toBe(0);
@@ -57,6 +63,7 @@ test.describe("NexaPay end-to-end browser workflows", () => {
     // 4. Add Money: first test strict monetary validation rejection, then fund INR 500
     await page.getByRole("link", { name: "Add Money" }).click();
     await expect(page).toHaveURL(/\/add-money/);
+    await expect(page.getByRole("heading", { name: "Deposit Funds" })).toBeVisible();
     const fundAmountInput = page.locator('input[type="number"]');
     await fundAmountInput.fill("10.123");
     await page.evaluate(() => {
@@ -73,6 +80,7 @@ test.describe("NexaPay end-to-end browser workflows", () => {
     // 5. Multi-Currency FX Exchange: lock rate & swap INR 100 -> USD
     await page.getByRole("link", { name: "Currency Exchange" }).click();
     await expect(page).toHaveURL(/\/exchange/);
+    await expect(page.getByRole("heading", { name: "Currency Converter" })).toBeVisible();
     const fxAmountInput = page.locator('input[type="number"]');
     await fxAmountInput.fill("100");
     await expect(page.getByText(/Rate Lock:/)).toBeVisible();
@@ -84,6 +92,7 @@ test.describe("NexaPay end-to-end browser workflows", () => {
     // 6. P2P Transfer + Save Beneficiary + Duplicate Idempotency Replay + Overdraft Rejection
     await page.getByRole("link", { name: "Send Money" }).click();
     await expect(page).toHaveURL(/\/send/);
+    await expect(page.getByRole("heading", { name: "Transfer Funds" })).toBeVisible();
     await page.getByPlaceholder("recipient@example.com").fill(recipientEmail);
     await page.getByRole("button", { name: /Save/i }).click();
     await expect(page.locator(".alert-success")).toContainText("Trusted Contacts");
@@ -105,6 +114,7 @@ test.describe("NexaPay end-to-end browser workflows", () => {
     // 7. Merchants & Scannable QR Payment Link Checkout
     await page.getByRole("link", { name: "Merchants & QR" }).click();
     await expect(page).toHaveURL(/\/merchants/);
+    await expect(page.getByRole("heading", { name: "Pay a Merchant" })).toBeVisible();
     await page.getByPlaceholder("Business Name (e.g. NexaPay Cafe)").fill("E2E Roasters");
     await page.getByRole("button", { name: "Onboard" }).click();
     await expect(page.locator(".alert-success")).toContainText("Merchant storefront");
@@ -116,10 +126,31 @@ test.describe("NexaPay end-to-end browser workflows", () => {
     // 8. Withdrawal flow
     await page.getByRole("link", { name: "Withdraw" }).click();
     await expect(page).toHaveURL(/\/withdraw/);
+    await expect(page.getByRole("heading", { name: "Bank Payout" })).toBeVisible();
     await page.locator('input[type="number"]').fill("50");
     await page.getByRole("button", { name: "Withdraw to Bank" }).click();
     await expect(page.locator(".alert-success")).toContainText("SUCCEEDED");
     await expect(page.locator(".alert-success")).toContainText("CAPTURED");
+
+    // 8b. Set Wallet Transaction PIN & authorize a PIN-protected transfer seamlessly in UI
+    await page.getByRole("link", { name: "Security & Devices" }).click();
+    await expect(page).toHaveURL(/\/security/);
+    await expect(page.getByRole("heading", { name: "Wallet Transaction PIN" })).toBeVisible();
+    await page.getByPlaceholder("New 4-6 digit PIN").fill("492817");
+    await page.getByPlaceholder("Account password to authorize").fill(pw);
+    await page.getByRole("button", { name: "Set Transaction PIN" }).click();
+    await expect(page.locator(".alert-success")).toContainText("Wallet Transaction PIN updated");
+
+    await page.getByRole("link", { name: "Send Money" }).click();
+    await expect(page).toHaveURL(/\/send/);
+    await expect(page.getByRole("heading", { name: "Transfer Funds" })).toBeVisible();
+    await page.getByPlaceholder("recipient@example.com").fill(recipientEmail);
+    await page.locator('input[type="number"]').fill("25");
+    await page.getByRole("button", { name: "Send Money" }).click();
+    await expect(page.getByText("Enter Wallet Transaction PIN")).toBeVisible();
+    await page.getByPlaceholder("••••••").fill("492817");
+    await page.getByRole("button", { name: "Confirm & Pay" }).click();
+    await expect(page.getByText("Transfer Succeeded")).toBeVisible();
 
     // 9. Sign out revokes session and redirects away from protected routes
     await page.getByRole("button", { name: "Sign Out" }).click();

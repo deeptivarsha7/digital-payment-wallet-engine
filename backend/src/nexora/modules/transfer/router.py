@@ -6,7 +6,8 @@ from pydantic import BaseModel, EmailStr, Field
 
 from nexora.core.database import get_session_factory, run_with_deadlock_retry
 from nexora.core.enums import SpendingCategory
-from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.auth.dependencies import AuthContext
+from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.transfer.service import execute_p2p_transfer
 from nexora.modules.user.models import User
 
@@ -16,6 +17,7 @@ router = APIRouter(prefix="/transfers", tags=["Transfers"])
 class TransferRequest(BaseModel):
     recipient_id: uuid.UUID | None = None
     recipient_email: EmailStr | None = None
+    recipient_identifier: str | None = Field(default=None, min_length=2, max_length=255)
     source_wallet_id: uuid.UUID | None = None
     amount_minor: int = Field(gt=0)
     currency: str = Field(default="INR", min_length=3, max_length=3)
@@ -27,7 +29,7 @@ class TransferRequest(BaseModel):
 async def create_transfer(
     body: TransferRequest,
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_payment_pin_if_enabled),
 ):
     factory = get_session_factory()
 
@@ -44,6 +46,7 @@ async def create_transfer(
                     currency=body.currency,
                     recipient_id=body.recipient_id,
                     recipient_email=body.recipient_email,
+                    recipient_identifier=body.recipient_identifier,
                     source_wallet_id=body.source_wallet_id,
                     description=body.description,
                     category=body.category,

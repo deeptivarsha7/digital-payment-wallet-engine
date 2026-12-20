@@ -10,6 +10,7 @@ from nexora.core.exceptions import ConflictError, NotFoundError, ValidationError
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.contacts.models import Beneficiary
 from nexora.modules.user.models import User
+from nexora.modules.user.resolver import mask_email, mask_phone, resolve_user_by_identifier
 
 router = APIRouter(prefix="/contacts", tags=["Saved Beneficiaries"])
 
@@ -17,6 +18,7 @@ router = APIRouter(prefix="/contacts", tags=["Saved Beneficiaries"])
 class SaveBeneficiaryRequest(BaseModel):
     beneficiary_user_id: uuid.UUID | None = None
     email: EmailStr | None = None
+    identifier: str | None = Field(default=None, min_length=2, max_length=255)
     nickname: str | None = Field(default=None, max_length=80)
     is_favorite: bool = False
 
@@ -24,11 +26,6 @@ class SaveBeneficiaryRequest(BaseModel):
 class UpdateBeneficiaryRequest(BaseModel):
     nickname: str | None = Field(default=None, max_length=80)
     is_favorite: bool | None = None
-
-
-def _mask_email(email: str) -> str:
-    local, _, domain = email.partition("@")
-    return f"{local[:2]}***@{domain}" if len(local) > 2 else f"***@{domain}"
 
 
 @router.get("")
@@ -48,8 +45,10 @@ async def list_beneficiaries(
                 "id": str(b.id),
                 "beneficiary_user_id": str(u.id),
                 "full_name": u.full_name,
+                "pay_handle": u.pay_handle,
                 "email": u.email,
-                "masked_email": _mask_email(u.email),
+                "masked_email": mask_email(u.email),
+                "masked_phone": mask_phone(u.phone),
                 "nickname": b.nickname,
                 "is_favorite": b.is_favorite,
                 "is_verified": bool(u.email_verified or u.phone_verified),
@@ -67,14 +66,15 @@ async def add_beneficiary(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    if body.beneficiary_user_id is not None:
-        target = await db.get(User, body.beneficiary_user_id)
-    elif body.email is not None:
-        target = (
-            await db.execute(select(User).where(User.email == body.email.strip().lower()))
-        ).scalar_one_or_none()
-    else:
-        raise ValidationError("BENEFICIARY_REQUIRED", "Provide beneficiary_user_id or email.")
+    if body.beneficiary_user_id is None and body.email is None and not body.identifier:
+        raise ValidationError("BENEFICIARY_REQUIRED", "Provide beneficiary_user_id, email, or identifier.")
+
+    target = await resolve_user_by_identifier(
+        db,
+        user_id=body.beneficiary_user_id,
+        email=body.email,
+        identifier=body.identifier,
+    )
 
     if target is None or target.status != "ACTIVE":
         raise NotFoundError("BENEFICIARY_NOT_FOUND", "Active recipient account was not found.")
@@ -104,8 +104,10 @@ async def add_beneficiary(
         "id": str(b.id),
         "beneficiary_user_id": str(target.id),
         "full_name": target.full_name,
+        "pay_handle": target.pay_handle,
         "email": target.email,
-        "masked_email": _mask_email(target.email),
+        "masked_email": mask_email(target.email),
+        "masked_phone": mask_phone(target.phone),
         "nickname": b.nickname,
         "is_favorite": b.is_favorite,
         "is_verified": bool(target.email_verified or target.phone_verified),

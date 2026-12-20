@@ -18,7 +18,7 @@ NexaPay (powered by the **Nexora** modular-monolith Python engine in `backend/sr
 | **Durable Idempotency** | Canonical SHA-256 request hashing + atomic `INSERT ... ON CONFLICT DO NOTHING` reservation (`90`-day retention for financial operations, `24`-hour for standard operations, never purging `IN_PROGRESS`). |
 | **Security, Cookies & WebSockets** | Argon2id password hashing, in-memory 15-min JWT access tokens (zero `localStorage` tokens), `HttpOnly`/`SameSite=Lax` refresh cookies + CSRF double-submit protection, `FOR UPDATE`-locked rotation with reuse family revocation, session-bound step-up tokens, and single-use opaque WebSocket tickets. |
 | **Outbox Claim/Lease & Reconciliation** | `FOR UPDATE SKIP LOCKED` lease-based outbox publishing (delivering to Kafka outside DB transactions + recovering expired worker leases), webhook delivery attempt tracking & secret rotation, keyset-paginated windowed reconciliation, and stuck `UNKNOWN` settlement recovery. |
-| **Realtime Consumer, Contacts & Merchant UX** | WebSocket live toast notifications & status auto-sync, `Ctrl+K` quick command/TXN search, responsive mobile navigation drawer, consolidated multi-currency net-worth valuation & 14-day SVG cashflow chart, saved trusted beneficiaries, scannable `qrcode` QR payment links & 2FA TOTP authenticator QR setup. |
+| **Realtime Consumer, QR & Everyday Wallet UX** | `@pay_handle`, phone, email, wallet-ref (`NXW-...`) & QR payment resolution, Personal Receive QR PNG & `jsqr` camera/image/payload Scan & Pay, opt-in Wallet Transaction PIN (5-attempt lockout), Split Bills & Reminders, auto-provisioned active currency receive vaults, linked bank default/remove, 80%/100% category budget alerts, 3-failure autopay auto-pause, `PENDING`/`UNKNOWN` `/sync-status`, live limit usage bars, printable receipts, offline/timeout API guard, WebSocket notifications, `Ctrl+K` command palette & 14-day SVG cashflow analytics. |
 | **Observability & DevOps** | Fail-closed production config validation, structured JSON logs with `X-Request-ID`, Prometheus `/metrics`, Grafana dashboard, Docker Compose (`postgres:18-alpine`), `python -m nexora.workers.reconciler`, and GitHub Actions CI (`ruff`, `mypy`, Alembic lifecycle, `pytest` + Hypothesis). |
 
 ---
@@ -63,7 +63,7 @@ See deep-dive technical docs:
 ```text
 payment_system/
 ├── backend/
-│   ├── alembic/                     # Async Alembic env + frozen 0001..0006 migrations & PG triggers
+│   ├── alembic/                     # Async Alembic env + frozen 0001..0007 migrations & PG triggers
 │   ├── src/nexora/
 │   │   ├── core/                    # Config validator, DB engine, least-privilege roles, triggers, money, security, metrics
 │   │   ├── modules/                 # auth, contacts, wallet, fx, ledger, transfer, funding, withdrawal,
@@ -143,16 +143,17 @@ For local testing after running `nexora.seed` (never exposed in customer-facing 
 All checks executed against real **PostgreSQL 18.4** (see full details in [Verification & Benchmark Report](docs/test-reports/VERIFICATION_REPORT.md)):
 
 - **Ruff Lint**: `ruff check src tests alembic` -> **All checks passed!**
-- **Mypy Type Check**: `mypy --config-file pyproject.toml src` -> **Success: no issues found in 106 source files**
-- **Alembic Lifecycle**: `alembic upgrade head && alembic downgrade base && alembic upgrade head` (`0001` -> `0002` -> `0003` -> `0004` -> `0005` -> `0006`) -> **Passed** cleanly with least-privilege DB roles (`nexora_migrator`, `nexora_app`, `nexora_readonly`), `SYSTEM_FX_LIQUIDITY`, `beneficiaries`, `fx_quotes`, `fx_conversions`, posting batches, and immutable headers
-- **Backend Automated Test Suite (`pytest -c pyproject.toml tests -v --tb=short`)**: **45 / 45 passed in 114.53s** (`0` warnings, `0` skipped, `0` failures) on migration-initialized schema (`alembic upgrade head`)
+- **Mypy Type Check**: `mypy --config-file pyproject.toml src` -> **Success: no issues found in 109 source files**
+- **Alembic Lifecycle**: `alembic upgrade head && alembic downgrade base && alembic upgrade head` (`0001` -> `0002` -> `0003` -> `0004` -> `0005` -> `0006` -> `0007`) -> **Passed** cleanly with least-privilege DB roles (`nexora_migrator`, `nexora_app`, `nexora_readonly`), `@pay_handle` / PIN lockout / `is_default` / `split_group_id` / autopay failure tracking, `SYSTEM_FX_LIQUIDITY`, `beneficiaries`, `fx_quotes`, `fx_conversions`, posting batches, and immutable headers
+- **Backend Automated Test Suite (`pytest -c pyproject.toml tests -v --tb=short`)**: **49 / 49 passed in 139.18s (`0:02:19`)** (`0` warnings, `0` skipped, `0` failures) on migration-initialized schema (`alembic upgrade head`)
   - `100` concurrent `₹100` withdrawals against `₹1,000` balance -> **10 succeeded (`201`), 90 rejected (`409`)**, final balance `₹0.00`
   - `10 INR -> USD` + `10 USD -> INR` simultaneous bidirectional FX swaps -> **20/20 succeeded, 0 deadlocks**, with dual-currency zero-sum conservation verified across `INR`, `USD`, and `JPY`
   - Daily spending limit boundary race (`5` simultaneous requests at limit) -> **1 succeeded (`201`), 4 blocked (`403`)**
   - Concurrent partial refunds (`3` simultaneous refunds on `₹100`) -> **2 succeeded (`201`), 1 rejected (`422`)**
   - `10 A -> B` + `10 B -> A` simultaneous transfers -> **20/20 succeeded, 0 deadlocks**
   - `5`-way concurrent refresh rotation -> **1 succeeded (`200`), 4 blocked (`401`)**, `Sec-WebSocket-Protocol` single-use tickets, MFA key rotation (`mfa_previous_encryption_key`), durable `ScheduledJob` delayed webhooks, saved beneficiaries lifecycle, and direct `nexora_app`/`nexora_readonly` DB role permission checks
+  - Everyday wallet invariants (`test_real_wallet_features.py`): Transaction PIN challenge/lockout + MFA non-bypass, `@handle`/phone resolution + auto-provisioned recipient currency vault, integer-conserving uneven Bill Split & reminders, linked payment method default promotion/deletion, 85%/105% category budget alerts, 3-failure autopay auto-pause, and delayed `/sync-status` recovery
   - Hypothesis property-based minor-unit & zero-sum conservation tests, PostgreSQL `PostingTemplate`, `ledger_posting_batches`, header immutability & FSM triggers, and clean empty-DB Alembic migration parity test
-- **Reconciliation & `UNKNOWN` Recovery CLI (`python -m nexora.workers.reconciler --once --strict`)**: **Passed (`exit 0`)**, `26` accounts audited cleanly on initial seed (`USD: 25,000=25,000`, `INR: 1,300,000=1,300,000`) and `124` accounts / `30` settlements post-E2E/benchmark (`0` discrepancies, `0` drift)
-- **Frontend Suite, Build & Browser E2E**: **8 / 8 Vitest passed in `5.08s`** · **`tsc -b && vite build` succeeded in `9.70s`** (`✓ 1660 modules transformed.`) · **Playwright headless Edge Chromium E2E `1 / 1 passed (17.2s)`** (covering FX exchange, saved contacts, scannable QR PNG checkout, Dashboard cashflow SVG & portfolio valuation, and full session safety)
-- **Live 2-Worker TCP HTTP Benchmark (`scripts/http_benchmark.py`)**: `0` errors across `wallet_reads_100` (`21.27 RPS`; warm baseline `134.13 RPS`), `shared_wallet_transfers` (`1`/`10`/`24` concurrency), and `independent_wallet_transfers` (`1`/`10`/`50`/`100` concurrency against single hot recipient)
+- **Reconciliation & `UNKNOWN` Recovery CLI (`python -m nexora.workers.reconciler --once --strict`)**: **Passed (`exit 0`)**, `0` discrepancies and `0` drift post-E2E across `91` accounts (`USD: 25,117=25,117`, `INR: 1,387,500=1,387,500`, `2` matched provider settlements)
+- **Frontend Suite, Build & Browser E2E**: **10 / 10 Vitest passed in `5.89s`** · **`tsc -b && vite build` succeeded in `7.91s`** (`✓ 1665 modules transformed.`) · **Playwright headless Edge Chromium E2E `1 / 1 passed (17.6s; 19.4s total)`** (covering Receive QR PNG, FX exchange, saved contacts, scannable QR PNG checkout, Dashboard cashflow SVG & portfolio valuation, Wallet Transaction PIN `428` verification flow, and session safety)
+- **Live 2-Worker TCP HTTP Benchmark (`scripts/http_benchmark.py`, baseline prior run)**: `0` errors across `wallet_reads_100` (`21.27 RPS`; warm baseline `134.13 RPS`), `shared_wallet_transfers` (`1`/`10`/`24` concurrency), and `independent_wallet_transfers` (`1`/`10`/`50`/`100` concurrency against single hot recipient)

@@ -11,7 +11,7 @@ import {
   getAccessToken,
   setAccessToken,
 } from "../services/api";
-import { formatMinorSimple, parseMajorToMinorStrict, toMinor } from "../utils/currency";
+import { formatMinorSimple, minorToMajorInput, parseMajorToMinorStrict, stepForCurrency, toMinor } from "../utils/currency";
 
 describe("Currency precision (decimal string minor units)", () => {
   it("converts major currency inputs deterministically without float drift", () => {
@@ -36,6 +36,15 @@ describe("Currency precision (decimal string minor units)", () => {
     expect(() => parseMajorToMinorStrict("10.123", "INR")).toThrow(/decimal places/i);
     expect(() => parseMajorToMinorStrict("NaN", "USD")).toThrow(/invalid monetary format/i);
     expect(() => parseMajorToMinorStrict("10", "XYZ")).toThrow(/unsupported currency/i);
+  });
+
+  it("derives HTML input step sizes and major inputs accurately across precisions", () => {
+    expect(stepForCurrency("INR")).toBe("0.01");
+    expect(stepForCurrency("JPY")).toBe("1");
+    expect(stepForCurrency("BHD")).toBe("0.001");
+    expect(minorToMajorInput(500, "JPY")).toBe("500");
+    expect(minorToMajorInput(1250, "BHD")).toBe("1.250");
+    expect(minorToMajorInput(10050, "INR")).toBe("100.50");
   });
 });
 
@@ -181,5 +190,31 @@ describe("QR code generation library compatibility", () => {
     const totpUri = await QRCode.toDataURL("otpauth://totp/NexaPay:user@nexora.dev?secret=JBSWY3DPEHPK3PXP&issuer=NexaPay");
     expect(checkoutUri).toMatch(/^data:image\/png;base64,/);
     expect(totpUri).toMatch(/^data:image\/png;base64,/);
+  });
+
+  it("blocks requests cleanly when offline and forwards X-Transaction-PIN header safely", async () => {
+    const origOnline = navigator.onLine;
+    Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
+    await expect(
+      apiRequest("/transfers", { method: "POST", idempotencyKey: "k-offline", body: {} })
+    ).rejects.toMatchObject({ code: "NETWORK_OFFLINE" });
+    Object.defineProperty(navigator, "onLine", { value: origOnline, configurable: true });
+
+    setAccessToken("mem-pin-jwt");
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await apiRequest("/transfers", {
+      method: "POST",
+      idempotencyKey: "k-pin",
+      transactionPin: "492817",
+      body: { amount_minor: 100 },
+    });
+    const [, init] = fetchMock.mock.calls[0];
+    expect((init.headers as Record<string, string>)["X-Transaction-PIN"]).toBe("492817");
   });
 });

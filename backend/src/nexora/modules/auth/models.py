@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,6 +11,9 @@ from nexora.modules.user.models import utcnow
 
 class UserCredential(Base):
     __tablename__ = "user_credentials"
+    __table_args__ = (
+        CheckConstraint("pin_failed_attempts >= 0", name="chk_user_cred_pin_failed_non_neg"),
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
@@ -19,6 +22,9 @@ class UserCredential(Base):
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     mfa_secret: Mapped[str | None] = mapped_column(String(256), nullable=True)
     transaction_pin_hash: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    pin_failed_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pin_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    require_pin_on_payments: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     email_otp_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     email_otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     phone_otp_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)

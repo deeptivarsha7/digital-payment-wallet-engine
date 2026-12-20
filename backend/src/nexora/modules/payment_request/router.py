@@ -10,12 +10,17 @@ from nexora.core.database import get_db
 from nexora.core.enums import PaymentRequestStatus
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.ledger.service import append_outbox_event, generate_reference
+from nexora.modules.notification.models import Notification
+from nexora.modules.notification.router import ws_hub
 from nexora.modules.payment_request.models import PaymentRequest
 from nexora.modules.transfer.service import execute_p2p_transfer
 from nexora.modules.user.models import User
-from nexora.modules.wallet.service import get_default_wallet_for_user
+from nexora.modules.user.resolver import resolve_user_by_identifier
+from nexora.modules.wallet.service import ensure_user_wallet_for_currency
 
 router = APIRouter(prefix="/payment-requests", tags=["Payment Requests"])
 
@@ -23,9 +28,23 @@ router = APIRouter(prefix="/payment-requests", tags=["Payment Requests"])
 class CreatePaymentRequestBody(BaseModel):
     payer_id: uuid.UUID | None = None
     payer_email: EmailStr | None = None
+    payer_identifier: str | None = Field(default=None, min_length=2, max_length=255)
     amount_minor: int = Field(gt=0)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     description: str | None = Field(default=None, max_length=255)
+    expires_in_hours: int = Field(default=72, ge=1, le=720)
+
+
+class SplitParticipantInput(BaseModel):
+    identifier: str = Field(min_length=2, max_length=255)
+    amount_minor: int | None = Field(default=None, gt=0)
+
+
+class CreateBillSplitBody(BaseModel):
+    participants: list[SplitParticipantInput] = Field(min_length=1, max_length=12)
+    total_amount_minor: int | None = Field(default=None, gt=0)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    description: str = Field(default="Shared expense split", min_length=2, max_length=255)
     expires_in_hours: int = Field(default=72, ge=1, le=720)
 
 
@@ -35,12 +54,15 @@ def _serialize_pr(pr: PaymentRequest, users_map: dict[uuid.UUID, User]) -> dict:
     return {
         "id": str(pr.id),
         "reference": pr.reference,
+        "split_group_id": str(pr.split_group_id) if pr.split_group_id else None,
         "requester_user_id": str(pr.requester_user_id),
         "requester_name": req_u.full_name if req_u else None,
         "requester_email": req_u.email if req_u else None,
+        "requester_handle": req_u.pay_handle if req_u else None,
         "payer_user_id": str(pr.payer_user_id),
         "payer_name": pay_u.full_name if pay_u else None,
         "payer_email": pay_u.email if pay_u else None,
+        "payer_handle": pay_u.pay_handle if pay_u else None,
         "amount_minor": pr.amount_minor,
         "amount_formatted": format_minor(pr.amount_minor, pr.currency),
         "currency": pr.currency,
@@ -86,20 +108,22 @@ async def create_payment_request(
     spec = validate_currency(body.currency)
     validate_positive_minor(body.amount_minor)
 
-    if body.payer_id:
-        payer = await db.get(User, body.payer_id)
-    elif body.payer_email:
-        res = await db.execute(select(User).where(User.email == body.payer_email.strip().lower()))
-        payer = res.scalar_one_or_none()
-    else:
-        raise ValidationError("PAYER_REQUIRED", "Specify payer_id or payer_email.")
+    if body.payer_id is None and body.payer_email is None and not body.payer_identifier:
+        raise ValidationError("PAYER_REQUIRED", "Specify payer_id, payer_email, or payer_identifier.")
+
+    payer = await resolve_user_by_identifier(
+        db,
+        user_id=body.payer_id,
+        email=body.payer_email,
+        identifier=body.payer_identifier,
+    )
 
     if payer is None:
         raise NotFoundError("PAYER_NOT_FOUND", "Payer user not found.")
     if payer.id == auth.user.id:
         raise ValidationError("SELF_REQUEST_INVALID", "Cannot request money from yourself.")
 
-    requester_wallet = await get_default_wallet_for_user(db, user_id=auth.user.id, currency=spec.code)
+    requester_wallet = await ensure_user_wallet_for_currency(db, user_id=auth.user.id, currency=spec.code)
     now = datetime.now(UTC)
     pr = PaymentRequest(
         reference=generate_reference("PRQ"),
@@ -138,11 +162,99 @@ async def create_payment_request(
     return _serialize_pr(pr, {auth.user.id: auth.user, payer.id: payer})
 
 
+@router.post("/split", status_code=201)
+async def create_bill_split(
+    body: CreateBillSplitBody,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Split a shared bill equally or by custom shares across multiple NexaPay friends."""
+    spec = validate_currency(body.currency)
+    requester_wallet = await ensure_user_wallet_for_currency(db, user_id=auth.user.id, currency=spec.code)
+    now = datetime.now(UTC)
+    split_group_id = uuid.uuid4()
+
+    custom_mode = all(p.amount_minor is not None for p in body.participants)
+    shares: list[int]
+    if custom_mode:
+        shares = []
+        for p in body.participants:
+            assert p.amount_minor is not None
+            shares.append(validate_positive_minor(p.amount_minor))
+    else:
+        if body.total_amount_minor is None:
+            raise ValidationError("AMOUNT_REQUIRED", "Provide total_amount_minor or per-participant amount_minor.")
+        validate_positive_minor(body.total_amount_minor)
+        n = len(body.participants)
+        base, rem = divmod(body.total_amount_minor, n)
+        if base <= 0:
+            raise ValidationError("SPLIT_SHARE_TOO_SMALL", "Total amount is too small to split across participants.")
+        shares = [base + (1 if idx < rem else 0) for idx in range(n)]
+
+    seen_payers: set[uuid.UUID] = set()
+    created_requests: list[PaymentRequest] = []
+    users_map: dict[uuid.UUID, User] = {auth.user.id: auth.user}
+
+    for part, share_minor in zip(body.participants, shares, strict=True):
+        payer = await resolve_user_by_identifier(db, identifier=part.identifier)
+        if payer is None or payer.status != "ACTIVE":
+            raise NotFoundError("PAYER_NOT_FOUND", f"Participant '{part.identifier}' was not found.")
+        if payer.id == auth.user.id:
+            raise ValidationError("SELF_REQUEST_INVALID", "Exclude yourself from the payer list when splitting a bill.")
+        if payer.id in seen_payers:
+            raise ValidationError("DUPLICATE_SPLIT_PARTICIPANT", f"Duplicate participant '{part.identifier}' in split.")
+        seen_payers.add(payer.id)
+        users_map[payer.id] = payer
+
+        pr = PaymentRequest(
+            reference=generate_reference("PRQ"),
+            split_group_id=split_group_id,
+            requester_user_id=auth.user.id,
+            payer_user_id=payer.id,
+            requester_wallet_id=requester_wallet.id,
+            amount_minor=share_minor,
+            currency=spec.code,
+            description=body.description.strip(),
+            status=PaymentRequestStatus.PENDING.value,
+            expires_at=now + timedelta(hours=body.expires_in_hours),
+        )
+        db.add(pr)
+        await db.flush()
+        created_requests.append(pr)
+
+        append_outbox_event(
+            db,
+            aggregate_type="PAYMENT_REQUEST",
+            aggregate_id=str(pr.id),
+            event_type="PAYMENT_REQUEST_CREATED",
+            topic="nexora.events.notifications",
+            partition_key=str(payer.id),
+            payload={
+                "payment_request_id": str(pr.id),
+                "reference": pr.reference,
+                "requester_user_id": str(auth.user.id),
+                "requester_name": auth.user.full_name,
+                "payer_user_id": str(payer.id),
+                "amount_minor": pr.amount_minor,
+                "amount_formatted": format_minor(pr.amount_minor, pr.currency),
+                "currency": pr.currency,
+                "description": pr.description,
+            },
+        )
+
+    await db.commit()
+    return {
+        "split_group_id": str(split_group_id),
+        "currency": spec.code,
+        "requests": [_serialize_pr(r, users_map) for r in created_requests],
+    }
+
+
 @router.post("/{request_id}/accept")
 async def accept_payment_request(
     request_id: uuid.UUID,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_payment_pin_if_enabled),
     db: AsyncSession = Depends(get_db),
 ):
     res = await db.execute(
@@ -217,3 +329,45 @@ async def cancel_payment_request(
     pr.updated_at = datetime.now(UTC)
     await db.commit()
     return {"payment_request_id": str(pr.id), "status": pr.status}
+
+
+@router.post("/{request_id}/remind")
+async def send_payment_request_reminder(
+    request_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    await rate_limiter.check_and_increment(f"pr:remind:{request_id}", limit=1, window_seconds=60)
+    pr = await db.get(PaymentRequest, request_id)
+    if pr is None:
+        raise NotFoundError("PAYMENT_REQUEST_NOT_FOUND", "Payment request not found.")
+    if pr.requester_user_id != auth.user.id:
+        raise AuthorizationError("FORBIDDEN", "Only the requester can send a payment reminder.")
+    if pr.status != PaymentRequestStatus.PENDING.value:
+        raise ConflictError("INVALID_REQUEST_STATE", f"Cannot remind a '{pr.status}' request.")
+
+    note = Notification(
+        user_id=pr.payer_user_id,
+        title="Payment Request Reminder",
+        message=(
+            f"{auth.user.full_name} reminded you about {format_minor(pr.amount_minor, pr.currency)} "
+            f"({pr.reference}): {pr.description or 'Pending request'}."
+        ),
+        category="PAYMENT_REQUEST",
+        severity="INFO",
+    )
+    db.add(note)
+    await db.commit()
+    await ws_hub.push_to_user(
+        str(pr.payer_user_id),
+        {
+            "type": "NOTIFICATION",
+            "id": str(note.id),
+            "title": note.title,
+            "message": note.message,
+            "category": note.category,
+            "severity": note.severity,
+            "created_at": note.created_at.isoformat(),
+        },
+    )
+    return {"status": "reminder_sent", "payment_request_id": str(pr.id)}

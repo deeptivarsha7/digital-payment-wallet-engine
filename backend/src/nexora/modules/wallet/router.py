@@ -2,13 +2,15 @@ import uuid
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db
 from nexora.core.enums import WalletStatus
-from nexora.core.exceptions import AuthorizationError, RiskRejectedError
+from nexora.core.exceptions import AuthorizationError, ConflictError, RiskRejectedError
 from nexora.core.money import validate_currency
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.wallet.models import Wallet
 from nexora.modules.wallet.service import (
     create_wallet_for_user,
     freeze_wallet,
@@ -37,6 +39,10 @@ class UpdateLimitsRequest(BaseModel):
     daily_limit_minor: int = Field(gt=0)
     monthly_limit_minor: int = Field(gt=0)
     require_step_up_above_minor: int = Field(ge=0)
+
+
+class RenameWalletRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=60)
 
 
 @router.get("")
@@ -72,6 +78,32 @@ async def get_wallet_balance(
     db: AsyncSession = Depends(get_db),
 ):
     wallet = await get_owned_wallet(db, wallet_id=wallet_id, user_id=auth.user.id)
+    return await serialize_wallet(db, wallet)
+
+
+@router.patch("/{wallet_id}")
+async def rename_my_wallet(
+    wallet_id: uuid.UUID,
+    body: RenameWalletRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    wallet = await get_owned_wallet(db, wallet_id=wallet_id, user_id=auth.user.id)
+    clean_label = body.label.strip()
+    dup = (
+        await db.execute(
+            select(Wallet).where(
+                Wallet.user_id == auth.user.id,
+                Wallet.currency == wallet.currency,
+                Wallet.label == clean_label,
+                Wallet.id != wallet.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if dup is not None:
+        raise ConflictError("WALLET_ALREADY_EXISTS", f"Another {wallet.currency} wallet is already named '{clean_label}'.")
+    wallet.label = clean_label
+    await db.commit()
     return await serialize_wallet(db, wallet)
 
 

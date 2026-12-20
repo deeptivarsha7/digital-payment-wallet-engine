@@ -13,16 +13,21 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  QrCode,
   RotateCcw,
+  ScanLine,
   Search,
   ShieldAlert,
   ShieldCheck,
   User,
   Wallet as WalletIcon,
+  WifiOff,
   X,
 } from "lucide-react";
 import { CommandPalette } from "./CommandPalette";
 import { NexoraLogo } from "./NexoraLogo";
+import { ReceiveQrModal } from "./ReceiveQrModal";
+import { ScanQrModal } from "./ScanQrModal";
 import { ToastStack } from "./ToastStack";
 import { apiRequest } from "../services/api";
 import { useAuth } from "../context/AuthContext";
@@ -39,8 +44,22 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
   const location = useLocation();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
+  const [receiveQrOpen, setReceiveQrOpen] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
   const primaryWallet = wallets.find((w) => w.is_default) || wallets[0];
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     setDrawerOpen(false);
@@ -242,6 +261,7 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
                   textOverflow: "ellipsis",
                 }}
               >
+                {user?.pay_handle ? `@${user.pay_handle} · ` : ""}
                 {user?.email}
               </div>
             </div>
@@ -268,7 +288,25 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
               {subtitle && <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{subtitle}</div>}
             </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: "6px 10px", fontSize: 12.5, gap: 6 }}
+              onClick={() => setScanOpen(true)}
+              title="Scan QR Code or @handle"
+            >
+              <ScanLine size={14} /> Scan &amp; Pay
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: "6px 10px", fontSize: 12.5, gap: 6 }}
+              onClick={() => setReceiveQrOpen(true)}
+              title="Show my Receive QR"
+            >
+              <QrCode size={14} /> My QR
+            </button>
             <button
               type="button"
               className="btn btn-secondary"
@@ -363,10 +401,31 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
             )}
           </div>
         </header>
+        {!isOnline && (
+          <div
+            className="alert alert-warning"
+            style={{
+              margin: "12px 30px 0",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+              <WifiOff size={16} /> Offline Mode: Viewing last synced data. Reconnect before submitting payments.
+            </span>
+            <button type="button" className="btn btn-secondary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => void refreshAll()}>
+              Retry Sync
+            </button>
+          </div>
+        )}
         <main className="page-content">{children}</main>
       </div>
       <ToastStack />
       <CommandPalette open={searchOpen} onClose={() => setSearchOpen(false)} />
+      <ScanQrModal open={scanOpen} onClose={() => setScanOpen(false)} />
+      <ReceiveQrModal open={receiveQrOpen} onClose={() => setReceiveQrOpen(false)} />
     </div>
   );
 };

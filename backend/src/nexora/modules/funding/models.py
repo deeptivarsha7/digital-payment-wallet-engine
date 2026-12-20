@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, String
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, String, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -16,6 +16,13 @@ class PaymentMethod(Base):
             "method_type IN ('BANK_ACCOUNT','DEBIT_CARD','UPI_GATEWAY')",
             name="chk_payment_method_type",
         ),
+        Index("idx_payment_methods_user_default", "user_id", "is_default"),
+        Index(
+            "uq_payment_method_default_per_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("is_default = true"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -27,4 +34,5 @@ class PaymentMethod(Base):
     masked_identifier: Mapped[str] = mapped_column(String(64), nullable=False)
     provider_token: Mapped[str] = mapped_column(String(128), nullable=False)
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

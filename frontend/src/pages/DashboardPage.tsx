@@ -8,14 +8,20 @@ import {
   Building2,
   CreditCard,
   Globe,
+  QrCode,
+  ScanLine,
   ShieldCheck,
+  Trash2,
   Wallet as WalletIcon,
 } from "lucide-react";
 import { AppLayout } from "../components/Layout";
+import { ReceiveQrModal } from "../components/ReceiveQrModal";
+import { ScanQrModal } from "../components/ScanQrModal";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest } from "../services/api";
 import type { CashflowSummary, PortfolioSummary, TransactionItem } from "../types";
+import { stepForCurrency } from "../utils/currency";
 
 interface SpendingData {
   currency: string;
@@ -43,6 +49,8 @@ export const DashboardPage: React.FC = () => {
   const [budgetCat, setBudgetCat] = useState("TRANSFERS");
   const [budgetLimit, setBudgetLimit] = useState("15000");
   const [budgetErr, setBudgetErr] = useState<string | null>(null);
+  const [scanOpen, setScanOpen] = useState(false);
+  const [receiveQrOpen, setReceiveQrOpen] = useState(false);
 
   const activeWallet = wallets.find((w) => w.id === selectedWalletId) || wallets.find((w) => w.is_default) || wallets[0];
 
@@ -84,6 +92,11 @@ export const DashboardPage: React.FC = () => {
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#cbd5e1", fontWeight: 600 }}>
                 <WalletIcon size={14} color="#93c5fd" />
                 {activeWallet ? `${activeWallet.label} (${activeWallet.wallet_reference})` : "Primary Wallet"}
+                {user?.pay_handle && (
+                  <span className="mono" style={{ color: "#93c5fd" }}>
+                    · @{user.pay_handle}
+                  </span>
+                )}
               </span>
               {activeWallet && <StatusBadge status={activeWallet.status} />}
             </div>
@@ -142,14 +155,20 @@ export const DashboardPage: React.FC = () => {
             borderTop: "1px solid rgba(255, 255, 255, 0.12)",
           }}
         >
-          <Link to="/add-money" className="btn btn-primary">
+          <button type="button" className="btn btn-primary" onClick={() => setScanOpen(true)}>
+            <ScanLine size={15} /> Scan &amp; Pay
+          </button>
+          <button type="button" className="btn btn-secondary" onClick={() => setReceiveQrOpen(true)}>
+            <QrCode size={15} /> My QR
+          </button>
+          <Link to="/add-money" className="btn btn-secondary">
             <ArrowDownLeft size={15} /> Add Money
           </Link>
           <Link to="/send" className="btn btn-secondary">
             <ArrowUpRight size={15} /> Send
           </Link>
           <Link to="/requests" className="btn btn-secondary">
-            <ArrowLeftRight size={15} /> Request
+            <ArrowLeftRight size={15} /> Request / Split
           </Link>
           <Link to="/withdraw" className="btn btn-secondary">
             <CreditCard size={15} /> Withdraw
@@ -162,6 +181,46 @@ export const DashboardPage: React.FC = () => {
           </Link>
         </div>
       </div>
+
+      {user && (!user.email_verified || !user.phone_verified || !user.has_transaction_pin) && (
+        <div
+          className="card"
+          style={{
+            marginBottom: 20,
+            padding: "14px 20px",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 12,
+            borderColor: "#bfdbfe",
+            background: "#f8fbff",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <ShieldCheck size={18} color="#2563eb" />
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13.5 }}>Complete Your Wallet Protection</div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                {!user.has_transaction_pin ? "Set a 4-6 digit Transaction PIN · " : ""}
+                {!user.email_verified || !user.phone_verified ? "Verify email & phone OTP to unlock trusted badges" : ""}
+              </div>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            {!user.has_transaction_pin && (
+              <Link to="/security" className="btn btn-primary" style={{ padding: "6px 12px", fontSize: 12 }}>
+                Set Transaction PIN
+              </Link>
+            )}
+            {(!user.email_verified || !user.phone_verified) && (
+              <Link to="/profile" className="btn btn-secondary" style={{ padding: "6px 12px", fontSize: 12 }}>
+                Verify Contact OTPs
+              </Link>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Multi-Currency Portfolio Net Worth & 14-Day Cashflow Chart */}
       <div className="grid-2" style={{ marginBottom: 22 }}>
@@ -303,11 +362,24 @@ export const DashboardPage: React.FC = () => {
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
                 {spending.budgets.map((b) => (
                   <div key={b.id}>
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 3 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, marginBottom: 3, gap: 6 }}>
                       <span style={{ fontWeight: 500 }}>{b.category.replace(/_/g, " ")}</span>
-                      <span className="tabular" style={{ fontWeight: 600, color: b.over_budget ? "var(--color-danger)" : "var(--color-success)" }}>
-                        {b.spent_formatted} / {b.monthly_limit_formatted} ({b.utilization_percent}%)
-                      </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <span className="tabular" style={{ fontWeight: 600, color: b.over_budget ? "var(--color-danger)" : "var(--color-success)" }}>
+                          {b.spent_formatted} / {b.monthly_limit_formatted} ({b.utilization_percent}%)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiRequest(`/analytics/budgets/${b.id}`, { method: "DELETE" });
+                            loadSpending();
+                          }}
+                          title="Delete budget"
+                          style={{ border: "none", background: "transparent", cursor: "pointer", padding: 2, color: "var(--text-muted)" }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
                     </div>
                     <div style={{ height: 5, background: "#e2e8f0", borderRadius: 99, overflow: "hidden" }}>
                       <div
@@ -353,7 +425,15 @@ export const DashboardPage: React.FC = () => {
                 <option value="UTILITIES">Utilities & Bills</option>
                 <option value="TRAVEL">Travel</option>
               </select>
-              <input className="input tabular" style={{ maxWidth: 110, padding: "6px 8px", fontSize: 12 }} type="number" min="1" value={budgetLimit} onChange={(e) => setBudgetLimit(e.target.value)} />
+              <input
+                className="input tabular"
+                style={{ maxWidth: 110, padding: "6px 8px", fontSize: 12 }}
+                type="number"
+                step={stepForCurrency(activeWallet?.currency || "INR")}
+                min="1"
+                value={budgetLimit}
+                onChange={(e) => setBudgetLimit(e.target.value)}
+              />
               <button className="btn btn-secondary" style={{ padding: "6px 12px", fontSize: 12, whiteSpace: "nowrap" }} type="submit">
                 Set Budget
               </button>
@@ -482,6 +562,8 @@ export const DashboardPage: React.FC = () => {
           </table>
         </div>
       </div>
+      <ScanQrModal open={scanOpen} onClose={() => setScanOpen(false)} />
+      <ReceiveQrModal open={receiveQrOpen} onClose={() => setReceiveQrOpen(false)} />
     </AppLayout>
   );
 };

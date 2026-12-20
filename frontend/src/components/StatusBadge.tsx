@@ -20,6 +20,8 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
       "EMAIL_VERIFIED",
       "PHONE_VERIFIED",
       "HEALTHY",
+      "PIN_REQUIRED",
+      "PIN_SET",
     ].includes(s)
   ) {
     cls = "badge-success";
@@ -36,6 +38,7 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
       "UNKNOWN",
       "OPEN",
       "RESOLVED_ESCALATED",
+      "PIN_NOT_SET",
     ].includes(s)
   ) {
     cls = "badge-warning";

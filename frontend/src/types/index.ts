@@ -10,12 +10,15 @@ export interface UserProfile {
   id: string;
   email: string;
   phone: string;
+  pay_handle?: string | null;
   full_name: string;
   role: UserRole;
   status: string;
   email_verified: boolean;
   phone_verified: boolean;
   mfa_enabled: boolean;
+  has_transaction_pin?: boolean;
+  require_pin_on_payments?: boolean;
   created_at: string;
 }
 
@@ -24,6 +27,10 @@ export interface WalletLimits {
   daily_limit_minor: number;
   monthly_limit_minor: number;
   require_step_up_above_minor: number;
+  daily_spent_minor?: number;
+  monthly_spent_minor?: number;
+  daily_spent_formatted?: string;
+  monthly_spent_formatted?: string;
 }
 
 export interface Wallet {
@@ -82,7 +89,9 @@ export interface TransactionItem {
   amount_minor: number;
   amount_formatted: string;
   fee_minor: number;
+  fee_formatted?: string;
   refunded_amount_minor: number;
+  refunded_amount_formatted?: string;
   source_wallet_id?: string | null;
   destination_wallet_id?: string | null;
   related_transaction_id?: string | null;
@@ -138,8 +147,10 @@ export interface BeneficiaryItem {
   id: string;
   beneficiary_user_id: string;
   full_name: string;
+  pay_handle?: string | null;
   email: string;
   masked_email: string;
+  masked_phone?: string | null;
   nickname?: string | null;
   is_favorite: boolean;
   is_verified: boolean;
@@ -270,18 +281,22 @@ export interface PaymentMethod {
   label: string;
   masked_identifier: string;
   is_verified: boolean;
+  is_default?: boolean;
   created_at: string;
 }
 
 export interface PaymentRequestItem {
   id: string;
   reference: string;
+  split_group_id?: string | null;
   requester_user_id: string;
   requester_name?: string;
   requester_email?: string;
+  requester_handle?: string | null;
   payer_user_id: string;
   payer_name?: string;
   payer_email?: string;
+  payer_handle?: string | null;
   amount_minor: number;
   amount_formatted: string;
   currency: string;
@@ -297,6 +312,8 @@ export interface MerchantItem {
   merchant_code: string;
   business_name: string;
   category: string;
+  currency?: string;
+  static_qr_payload?: string;
   status: string;
   wallet_id: string;
   owner_user_id: string;

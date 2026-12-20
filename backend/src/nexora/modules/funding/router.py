@@ -4,7 +4,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db
@@ -38,6 +38,7 @@ class CreatePaymentMethodRequest(BaseModel):
     method_type: PaymentMethodType
     label: str = Field(min_length=2, max_length=100)
     masked_identifier: str = Field(min_length=4, max_length=64)
+    make_default: bool = False
 
 
 class FundingRequest(BaseModel):
@@ -58,7 +59,7 @@ async def list_payment_methods(
     res = await db.execute(
         select(PaymentMethod)
         .where(PaymentMethod.user_id == auth.user.id)
-        .order_by(PaymentMethod.created_at.desc())
+        .order_by(PaymentMethod.is_default.desc(), PaymentMethod.created_at.desc())
     )
     return {
         "items": [
@@ -68,6 +69,7 @@ async def list_payment_methods(
                 "label": pm.label,
                 "masked_identifier": pm.masked_identifier,
                 "is_verified": pm.is_verified,
+                "is_default": pm.is_default,
                 "created_at": pm.created_at.isoformat(),
             }
             for pm in res.scalars().all()
@@ -81,6 +83,19 @@ async def add_payment_method(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    existing_res = await db.execute(
+        select(PaymentMethod).where(PaymentMethod.user_id == auth.user.id)
+    )
+    existing = existing_res.scalars().all()
+    should_be_default = body.make_default or not any(p.is_default for p in existing)
+    if should_be_default and existing:
+        await db.execute(
+            update(PaymentMethod)
+            .where(PaymentMethod.user_id == auth.user.id, PaymentMethod.is_default.is_(True))
+            .values(is_default=False)
+        )
+        await db.flush()
+
     pm = PaymentMethod(
         user_id=auth.user.id,
         method_type=body.method_type.value,
@@ -88,6 +103,7 @@ async def add_payment_method(
         masked_identifier=body.masked_identifier.strip(),
         provider_token=f"tok_sim_{secrets.token_hex(12)}",
         is_verified=True,
+        is_default=should_be_default,
     )
     db.add(pm)
     await db.commit()
@@ -97,8 +113,55 @@ async def add_payment_method(
         "label": pm.label,
         "masked_identifier": pm.masked_identifier,
         "is_verified": pm.is_verified,
+        "is_default": pm.is_default,
         "created_at": pm.created_at.isoformat(),
     }
+
+
+@router.post("/payment-methods/{method_id}/default")
+async def set_default_payment_method(
+    method_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    pm = await db.get(PaymentMethod, method_id)
+    if pm is None or pm.user_id != auth.user.id:
+        raise NotFoundError("PAYMENT_METHOD_NOT_FOUND", "Payment method not found.")
+    await db.execute(
+        update(PaymentMethod)
+        .where(PaymentMethod.user_id == auth.user.id, PaymentMethod.is_default.is_(True))
+        .values(is_default=False)
+    )
+    await db.flush()
+    pm.is_default = True
+    await db.commit()
+    return {"id": str(pm.id), "is_default": True}
+
+
+@router.delete("/payment-methods/{method_id}")
+async def remove_payment_method(
+    method_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    pm = await db.get(PaymentMethod, method_id)
+    if pm is None or pm.user_id != auth.user.id:
+        raise NotFoundError("PAYMENT_METHOD_NOT_FOUND", "Payment method not found.")
+    was_default = pm.is_default
+    await db.delete(pm)
+    await db.flush()
+    if was_default:
+        next_pm = (
+            await db.execute(
+                select(PaymentMethod)
+                .where(PaymentMethod.user_id == auth.user.id)
+                .order_by(PaymentMethod.created_at.desc())
+            )
+        ).scalars().first()
+        if next_pm is not None:
+            next_pm.is_default = True
+    await db.commit()
+    return {"status": "deleted", "id": str(method_id)}
 
 
 @router.post("", status_code=201)
@@ -138,6 +201,16 @@ async def initiate_funding(
         if pm is None or pm.user_id != auth.user.id:
             raise NotFoundError("PAYMENT_METHOD_NOT_FOUND", "Payment method not found.")
         method_label = f"{pm.label} ({pm.masked_identifier})"
+    else:
+        pm_default = (
+            await db.execute(
+                select(PaymentMethod)
+                .where(PaymentMethod.user_id == auth.user.id, PaymentMethod.method_type == body.method_type.value)
+                .order_by(PaymentMethod.is_default.desc(), PaymentMethod.created_at.desc())
+            )
+        ).scalars().first()
+        if pm_default is not None:
+            method_label = f"{pm_default.label} ({pm_default.masked_identifier})"
 
     provider_ref = generate_provider_ref("FND")
     initial_status = (

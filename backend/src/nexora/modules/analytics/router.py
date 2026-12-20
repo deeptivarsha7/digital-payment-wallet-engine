@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db
 from nexora.core.enums import SpendingCategory, TransactionStatus, TransactionType
+from nexora.core.exceptions import NotFoundError
 from nexora.core.money import format_minor, validate_currency
 from nexora.modules.account.models import LedgerAccount, WalletBalance
 from nexora.modules.analytics.models import SpendingBudget
@@ -139,6 +140,20 @@ async def upsert_budget(
         "currency": budget.currency,
         "monthly_limit_minor": budget.monthly_limit_minor,
     }
+
+
+@router.delete("/budgets/{budget_id}")
+async def delete_budget(
+    budget_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    budget = await db.get(SpendingBudget, budget_id)
+    if budget is None or budget.user_id != auth.user.id:
+        raise NotFoundError("BUDGET_NOT_FOUND", "Spending budget not found.")
+    await db.delete(budget)
+    await db.commit()
+    return {"status": "deleted", "id": str(budget_id)}
 
 
 @router.get("/cashflow")

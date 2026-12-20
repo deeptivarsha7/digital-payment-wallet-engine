@@ -14,13 +14,14 @@ interface QuickAction {
 const QUICK_ACTIONS: QuickAction[] = [
   { label: "Dashboard Overview", subtitle: "Portfolio balance & cashflow trends", path: "/dashboard", keywords: "home overview portfolio cashflow" },
   { label: "Currency Exchange (FX)", subtitle: "Convert across 8 currencies at mid-market rates", path: "/exchange", keywords: "fx swap convert currency usd inr eur gbp" },
-  { label: "Send Money", subtitle: "Zero-fee instant transfer to saved contacts", path: "/send", keywords: "transfer p2p send beneficiary pay" },
-  { label: "Add Money", subtitle: "Deposit via bank account, card, or UPI", path: "/add-money", keywords: "deposit fund topup bank" },
+  { label: "Send Money", subtitle: "Transfer via @handle, phone, email, or QR scan", path: "/send", keywords: "transfer p2p send beneficiary pay handle phone" },
+  { label: "Request Money & Split Bills", subtitle: "Split shared expenses or request multi-currency funds", path: "/requests", keywords: "request split bill group remind" },
+  { label: "Add Money", subtitle: "Deposit via linked bank account, card, or UPI", path: "/add-money", keywords: "deposit fund topup bank card" },
   { label: "Wallets & Limits", subtitle: "Create multi-currency vaults, freeze wallet, set limits", path: "/wallets", keywords: "wallet freeze limit unfreeze currency" },
   { label: "Merchants & QR Checkout", subtitle: "Scan/pay QR payment links & manage stores", path: "/merchants", keywords: "qr merchant checkout link settle" },
   { label: "Withdraw to Bank", subtitle: "Payout funds with reserved hold tracking", path: "/withdraw", keywords: "withdraw bank payout hold" },
   { label: "Activity & Statements", subtitle: "Download CSV / JSON / official PDF statements", path: "/transactions", keywords: "transactions statements pdf csv history" },
-  { label: "Security & 2FA Authenticator", subtitle: "Set up TOTP QR & revoke active devices", path: "/security", keywords: "mfa totp 2fa password devices session" },
+  { label: "Security, PIN & 2FA", subtitle: "Set Transaction PIN, TOTP QR & revoke active devices", path: "/security", keywords: "pin mfa totp 2fa password devices session" },
 ];
 
 export const CommandPalette: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => {

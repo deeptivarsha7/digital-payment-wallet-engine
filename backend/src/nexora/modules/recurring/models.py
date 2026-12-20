@@ -16,6 +16,7 @@ class RecurringPayment(Base):
         CheckConstraint("amount_minor > 0", name="chk_recurring_amount_pos"),
         CheckConstraint("frequency IN ('DAILY','WEEKLY','MONTHLY')", name="chk_recurring_freq"),
         CheckConstraint("status IN ('ACTIVE','PAUSED','CANCELLED','COMPLETED')", name="chk_recurring_status"),
+        CheckConstraint("consecutive_failures >= 0", name="chk_recurring_fail_non_neg"),
         Index("idx_recurring_due", "status", "next_run_at"),
     )
 
@@ -38,6 +39,7 @@ class RecurringPayment(Base):
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     execution_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_executions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(

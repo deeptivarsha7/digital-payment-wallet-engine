@@ -67,3 +67,18 @@ export function formatMinorSimple(minor: number, currency: string): string {
     maximumFractionDigits: digits,
   })}`;
 }
+
+export function stepForCurrency(currency: string): string {
+  const digits = SUPPORTED_CURRENCIES[currency.toUpperCase()]?.minorUnitDigits ?? 2;
+  if (digits === 0) return "1";
+  return `0.${"0".repeat(digits - 1)}1`;
+}
+
+export function minorToMajorInput(minor: number, currency: string): string {
+  const digits = SUPPORTED_CURRENCIES[currency.toUpperCase()]?.minorUnitDigits ?? 2;
+  if (digits === 0) return String(minor);
+  const val = minor / Math.pow(10, digits);
+  return val.toFixed(digits);
+}
+
+export const CURRENCY_CODES = Object.keys(SUPPORTED_CURRENCIES);

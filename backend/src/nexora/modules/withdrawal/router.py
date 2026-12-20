@@ -19,7 +19,8 @@ from nexora.core.enums import (
 )
 from nexora.core.exceptions import NotFoundError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
-from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.auth.dependencies import AuthContext
+from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.funding.models import PaymentMethod
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
 from nexora.modules.ledger.service import (
@@ -54,7 +55,7 @@ class WithdrawalRequest(BaseModel):
 async def initiate_withdrawal(
     body: WithdrawalRequest,
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_payment_pin_if_enabled),
 ):
     spec = validate_currency(body.currency)
     validate_positive_minor(body.amount_minor)
@@ -90,10 +91,12 @@ async def initiate_withdrawal(
                     bank_label = f"{pm.label} ({pm.masked_identifier})"
                 else:
                     pm_res = await session.execute(
-                        select(PaymentMethod).where(
+                        select(PaymentMethod)
+                        .where(
                             PaymentMethod.user_id == auth.user.id,
                             PaymentMethod.method_type == PaymentMethodType.BANK_ACCOUNT.value,
                         )
+                        .order_by(PaymentMethod.is_default.desc(), PaymentMethod.created_at.desc())
                     )
                     pm = pm_res.scalars().first()
                     if pm is not None:

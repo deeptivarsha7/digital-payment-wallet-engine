@@ -44,7 +44,9 @@ def _serialize_tx_summary(tx: LedgerTransaction, my_wallet_ids: set[uuid.UUID]) 
         "amount_minor": tx.amount_minor,
         "amount_formatted": format_minor(tx.amount_minor, tx.currency),
         "fee_minor": tx.fee_minor,
+        "fee_formatted": format_minor(tx.fee_minor, tx.currency),
         "refunded_amount_minor": tx.refunded_amount_minor,
+        "refunded_amount_formatted": format_minor(tx.refunded_amount_minor, tx.currency),
         "source_wallet_id": str(tx.source_wallet_id) if tx.source_wallet_id else None,
         "destination_wallet_id": str(tx.destination_wallet_id) if tx.destination_wallet_id else None,
         "related_transaction_id": str(tx.related_transaction_id) if tx.related_transaction_id else None,
@@ -257,6 +259,41 @@ async def get_transaction_detail(
         raise AuthorizationError("FORBIDDEN", "You do not have access to this transaction.")
 
     return await build_transaction_detail(db, tx=tx, my_wallet_ids=my_wallet_ids)
+
+
+@tx_router.post("/{transaction_id}/sync-status")
+async def sync_transaction_status(
+    transaction_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Safely check due delayed settlement jobs and return fresh status without releasing holds prematurely."""
+    from nexora.modules.provider_sim.jobs import process_due_scheduled_jobs
+    from nexora.modules.provider_sim.service import get_provider_adapter
+
+    tx = await db.get(LedgerTransaction, transaction_id)
+    if tx is None:
+        raise NotFoundError("TRANSACTION_NOT_FOUND", "Transaction not found.")
+
+    w_res = await db.execute(select(Wallet.id).where(Wallet.user_id == auth.user.id))
+    my_wallet_ids = set(w_res.scalars().all())
+    if (
+        auth.role not in ADMIN_ROLES
+        and tx.initiator_user_id != auth.user.id
+        and tx.source_wallet_id not in my_wallet_ids
+        and tx.destination_wallet_id not in my_wallet_ids
+    ):
+        raise AuthorizationError("FORBIDDEN", "You do not have access to this transaction.")
+
+    await process_due_scheduled_jobs(limit=10)
+    await db.refresh(tx)
+    provider_snapshot = None
+    if tx.external_reference:
+        provider_snapshot = await get_provider_adapter().fetch_status(db, provider_reference=tx.external_reference)
+
+    detail = await build_transaction_detail(db, tx=tx, my_wallet_ids=my_wallet_ids)
+    detail["provider_status"] = provider_snapshot.status if provider_snapshot else None
+    return detail
 
 
 @tx_router.get("/{transaction_id}/receipt")

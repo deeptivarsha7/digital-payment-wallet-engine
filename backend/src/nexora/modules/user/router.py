@@ -2,7 +2,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db
@@ -10,6 +10,7 @@ from nexora.core.exceptions import NotFoundError
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.models import UserCredential, UserSession
 from nexora.modules.user.models import User
+from nexora.modules.user.resolver import assign_custom_pay_handle, mask_email, mask_phone
 
 users_router = APIRouter(prefix="/users", tags=["Users"])
 security_router = APIRouter(prefix="/security", tags=["Security & Sessions"])
@@ -17,6 +18,7 @@ security_router = APIRouter(prefix="/security", tags=["Security & Sessions"])
 
 class UpdateProfileRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=150)
+    pay_handle: str | None = Field(default=None, min_length=3, max_length=40)
 
 
 @users_router.get("/me")
@@ -29,12 +31,15 @@ async def get_me(
         "id": str(auth.user.id),
         "email": auth.user.email,
         "phone": auth.user.phone,
+        "pay_handle": auth.user.pay_handle,
         "full_name": auth.user.full_name,
         "role": auth.user.role,
         "status": auth.user.status,
         "email_verified": auth.user.email_verified,
         "phone_verified": auth.user.phone_verified,
         "mfa_enabled": bool(cred and cred.mfa_enabled),
+        "has_transaction_pin": bool(cred and cred.transaction_pin_hash),
+        "require_pin_on_payments": bool(cred and cred.require_pin_on_payments),
         "created_at": auth.user.created_at.isoformat(),
     }
 
@@ -48,8 +53,16 @@ async def update_me(
     user = await db.get(User, auth.user.id)
     assert user is not None
     user.full_name = body.full_name.strip()
+    if body.pay_handle is not None and body.pay_handle.strip():
+        await assign_custom_pay_handle(db, user=user, raw_handle=body.pay_handle)
     await db.commit()
-    return {"id": str(user.id), "full_name": user.full_name, "email": user.email, "phone": user.phone}
+    return {
+        "id": str(user.id),
+        "full_name": user.full_name,
+        "email": user.email,
+        "phone": user.phone,
+        "pay_handle": user.pay_handle,
+    }
 
 
 @users_router.get("/lookup")
@@ -58,27 +71,33 @@ async def lookup_recipients(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    """Search active users by email, phone, or name for P2P transfers (masks sensitive identifiers)."""
-    term = f"%{q.strip()}%"
+    """Search active users by @pay_handle, phone number, name, or email for P2P transfers."""
+    clean_q = q.strip().lstrip("@")
+    term = f"%{clean_q}%"
     res = await db.execute(
         select(User)
         .where(
             User.id != auth.user.id,
             User.status == "ACTIVE",
-            (User.email.ilike(term)) | (User.full_name.ilike(term)) | (User.phone.ilike(term)),
+            (User.email.ilike(term))
+            | (User.full_name.ilike(term))
+            | (User.phone.ilike(term))
+            | (func.coalesce(User.pay_handle, "").ilike(term)),
         )
         .limit(10)
     )
     items = []
     for u in res.scalars().all():
-        local, _, domain = u.email.partition("@")
-        masked_email = f"{local[:2]}***@{domain}" if len(local) > 2 else f"***@{domain}"
         items.append(
             {
                 "id": str(u.id),
                 "full_name": u.full_name,
+                "pay_handle": u.pay_handle,
                 "email": u.email,
-                "masked_email": masked_email,
+                "masked_email": mask_email(u.email),
+                "masked_phone": mask_phone(u.phone),
+                "email_verified": u.email_verified,
+                "phone_verified": u.phone_verified,
                 "role": u.role,
             }
         )

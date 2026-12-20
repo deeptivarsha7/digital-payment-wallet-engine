@@ -1,10 +1,11 @@
-import React, { useState } from "react";
-import { CheckCircle2, Lock, Plus, ShieldCheck, Unlock } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { CheckCircle2, Lock, Pencil, Plus, ShieldCheck, Unlock } from "lucide-react";
 import { AppLayout } from "../components/Layout";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { StepUpModal } from "../components/StepUpModal";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApiError } from "../services/api";
+import { minorToMajorInput, stepForCurrency } from "../utils/currency";
 
 export const WalletsPage: React.FC = () => {
   const { wallets, refreshAll } = useAuth();
@@ -16,12 +17,25 @@ export const WalletsPage: React.FC = () => {
   const [unfreezeTarget, setUnfreezeTarget] = useState<string | null>(null);
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [stepUpReasons, setStepUpReasons] = useState<string[]>([]);
+  const [renameId, setRenameId] = useState<string | null>(null);
+  const [renameLabel, setRenameLabel] = useState("");
 
   const [limitWalletId, setLimitWalletId] = useState("");
-  const [perTx, setPerTx] = useState("100000");
-  const [daily, setDaily] = useState("250000");
-  const [monthly, setMonthly] = useState("1000000");
-  const [stepUpAbove, setStepUpAbove] = useState("50000");
+  const [perTx, setPerTx] = useState("100000.00");
+  const [daily, setDaily] = useState("250000.00");
+  const [monthly, setMonthly] = useState("1000000.00");
+  const [stepUpAbove, setStepUpAbove] = useState("50000.00");
+
+  const activeLimitWallet = wallets.find((w) => w.id === limitWalletId) || wallets[0];
+
+  useEffect(() => {
+    if (!activeLimitWallet?.limits) return;
+    const c = activeLimitWallet.currency;
+    setPerTx(minorToMajorInput(activeLimitWallet.limits.per_transaction_limit_minor, c));
+    setDaily(minorToMajorInput(activeLimitWallet.limits.daily_limit_minor, c));
+    setMonthly(minorToMajorInput(activeLimitWallet.limits.monthly_limit_minor, c));
+    setStepUpAbove(minorToMajorInput(activeLimitWallet.limits.require_step_up_above_minor, c));
+  }, [activeLimitWallet?.id, activeLimitWallet?.limits.daily_limit_minor, activeLimitWallet?.limits.monthly_limit_minor]);
 
   const createWallet = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -123,6 +137,7 @@ export const WalletsPage: React.FC = () => {
             SGD: "S$",
             AED: "د.إ",
             JPY: "¥",
+            BHD: "BD",
           };
           const badgeSym = symbolMap[w.currency] || w.currency;
           return (
@@ -215,6 +230,52 @@ export const WalletsPage: React.FC = () => {
                 </div>
               </div>
 
+              {w.limits && w.limits.daily_limit_minor > 0 && (() => {
+                const dailySpent = w.limits.daily_spent_minor || 0;
+                const dailyPct = Math.min(100, Math.round((dailySpent / w.limits.daily_limit_minor) * 100));
+                return (
+                  <div style={{ marginBottom: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: isPrimary ? "#cbd5e1" : "var(--text-muted)", marginBottom: 4 }}>
+                      <span>Daily Limit Used</span>
+                      <span className="tabular" style={{ fontWeight: 600 }}>
+                        {w.limits.daily_spent_formatted || "0"} ({dailyPct}%)
+                      </span>
+                    </div>
+                    <div style={{ height: 5, borderRadius: 99, background: isPrimary ? "rgba(255,255,255,0.16)" : "#e2e8f0", overflow: "hidden" }}>
+                      <div
+                        style={{
+                          height: "100%",
+                          width: `${Math.max(dailySpent > 0 ? 4 : 0, dailyPct)}%`,
+                          background: dailyPct > 85 ? "#f59e0b" : "#10b981",
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {renameId === w.id && (
+                <form
+                  onSubmit={async (ev) => {
+                    ev.preventDefault();
+                    setErr(null);
+                    try {
+                      await apiRequest(`/wallets/${w.id}`, { method: "PATCH", body: { label: renameLabel } });
+                      setRenameId(null);
+                      await refreshAll();
+                      setMsg("Wallet label updated.");
+                    } catch (e2) {
+                      setErr(e2 instanceof ApiError ? e2.message : "Rename failed.");
+                    }
+                  }}
+                  style={{ display: "flex", gap: 6, marginBottom: 10 }}
+                >
+                  <input className="input" style={{ padding: "5px 9px", fontSize: 12.5 }} value={renameLabel} onChange={(e) => setRenameLabel(e.target.value)} required />
+                  <button className="btn btn-primary" style={{ padding: "5px 10px", fontSize: 12 }} type="submit">Save</button>
+                  <button className="btn btn-secondary" style={{ padding: "5px 10px", fontSize: 12 }} type="button" onClick={() => setRenameId(null)}>Cancel</button>
+                </form>
+              )}
+
               {w.frozen_reason && (
                 <div style={{ fontSize: 12, color: isPrimary ? "#fda4af" : "var(--color-danger)", marginBottom: 10 }}>
                   Frozen Reason: {w.frozen_reason}
@@ -224,6 +285,16 @@ export const WalletsPage: React.FC = () => {
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: "auto", paddingTop: 4 }}>
                 <button className="btn btn-secondary" onClick={() => verifyLedger(w.id)}>
                   <ShieldCheck size={15} color={isPrimary ? "#6ee7b7" : "#047857"} /> Verify Balance Proof
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setRenameId(w.id);
+                    setRenameLabel(w.label);
+                  }}
+                >
+                  <Pencil size={13} /> Rename
                 </button>
                 {w.status === "ACTIVE" && (
                   <button className="btn btn-danger" onClick={() => freezeWallet(w.id)}>
@@ -302,20 +373,20 @@ export const WalletsPage: React.FC = () => {
             </div>
             <div className="grid-2">
               <div>
-                <label className="field-label">Per-Transfer Limit</label>
-                <input className="input tabular" type="number" min="1" value={perTx} onChange={(e) => setPerTx(e.target.value)} />
+                <label className="field-label">Per-Transfer Limit ({activeLimitWallet?.currency || "INR"})</label>
+                <input className="input tabular" type="number" step={stepForCurrency(activeLimitWallet?.currency || "INR")} min="1" value={perTx} onChange={(e) => setPerTx(e.target.value)} />
               </div>
               <div>
-                <label className="field-label">Daily Limit</label>
-                <input className="input tabular" type="number" min="1" value={daily} onChange={(e) => setDaily(e.target.value)} />
+                <label className="field-label">Daily Limit ({activeLimitWallet?.currency || "INR"})</label>
+                <input className="input tabular" type="number" step={stepForCurrency(activeLimitWallet?.currency || "INR")} min="1" value={daily} onChange={(e) => setDaily(e.target.value)} />
               </div>
               <div>
-                <label className="field-label">Monthly Limit</label>
-                <input className="input tabular" type="number" min="1" value={monthly} onChange={(e) => setMonthly(e.target.value)} />
+                <label className="field-label">Monthly Limit ({activeLimitWallet?.currency || "INR"})</label>
+                <input className="input tabular" type="number" step={stepForCurrency(activeLimitWallet?.currency || "INR")} min="1" value={monthly} onChange={(e) => setMonthly(e.target.value)} />
               </div>
               <div>
-                <label className="field-label">2FA Check Threshold</label>
-                <input className="input tabular" type="number" min="0" value={stepUpAbove} onChange={(e) => setStepUpAbove(e.target.value)} />
+                <label className="field-label">2FA Check Threshold ({activeLimitWallet?.currency || "INR"})</label>
+                <input className="input tabular" type="number" step={stepForCurrency(activeLimitWallet?.currency || "INR")} min="0" value={stepUpAbove} onChange={(e) => setStepUpAbove(e.target.value)} />
               </div>
             </div>
             <button className="btn btn-secondary" type="submit">

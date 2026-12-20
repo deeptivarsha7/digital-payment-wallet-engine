@@ -3,14 +3,21 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexora.core.enums import ACCOUNT_TYPE_DEFAULTS, LedgerAccountType, WalletStatus
+from nexora.core.enums import (
+    ACCOUNT_TYPE_DEFAULTS,
+    LedgerAccountType,
+    TransactionStatus,
+    TransactionType,
+    WalletStatus,
+)
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency
 from nexora.modules.account.models import LedgerAccount, WalletBalance
 from nexora.modules.audit.service import record_audit_log
+from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.ledger.service import verify_account_ledger_integrity
 from nexora.modules.limits.models import TransactionLimit
 from nexora.modules.wallet.models import Wallet
@@ -130,6 +137,71 @@ async def get_default_wallet_for_user(
     return wallet
 
 
+async def ensure_user_wallet_for_currency(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    currency: str = "INR",
+) -> Wallet:
+    """Return user's existing currency wallet (preserving any FROZEN/SUSPENDED status) or create one if absent."""
+    spec = validate_currency(currency)
+    res = await session.execute(
+        select(Wallet)
+        .where(Wallet.user_id == user_id, Wallet.currency == spec.code)
+        .order_by(Wallet.is_default.desc(), Wallet.created_at.asc())
+    )
+    wallet = res.scalars().first()
+    if wallet is not None:
+        return wallet
+    return await create_wallet_for_user(
+        session,
+        user_id=user_id,
+        currency=spec.code,
+        label=f"{spec.code} Wallet",
+        is_default=False,
+    )
+
+
+async def get_wallet_limit_usage(session: AsyncSession, wallet_id: uuid.UUID) -> tuple[int, int]:
+    now = datetime.now(UTC)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    outgoing_types = (
+        TransactionType.TRANSFER.value,
+        TransactionType.WITHDRAWAL.value,
+        TransactionType.MERCHANT_PAYMENT.value,
+        TransactionType.FX_SELL.value,
+    )
+    counted_statuses = (
+        TransactionStatus.SUCCEEDED.value,
+        TransactionStatus.PENDING.value,
+        TransactionStatus.PROCESSING.value,
+        TransactionStatus.UNKNOWN.value,
+        TransactionStatus.PARTIALLY_REFUNDED.value,
+    )
+    net_expr = func.coalesce(
+        func.sum(LedgerTransaction.amount_minor - LedgerTransaction.refunded_amount_minor),
+        0,
+    )
+    daily_res = await session.execute(
+        select(net_expr).where(
+            LedgerTransaction.source_wallet_id == wallet_id,
+            LedgerTransaction.tx_type.in_(outgoing_types),
+            LedgerTransaction.status.in_(counted_statuses),
+            LedgerTransaction.created_at >= day_start,
+        )
+    )
+    monthly_res = await session.execute(
+        select(net_expr).where(
+            LedgerTransaction.source_wallet_id == wallet_id,
+            LedgerTransaction.tx_type.in_(outgoing_types),
+            LedgerTransaction.status.in_(counted_statuses),
+            LedgerTransaction.created_at >= month_start,
+        )
+    )
+    return int(daily_res.scalar_one()), int(monthly_res.scalar_one())
+
+
 async def serialize_wallet(session: AsyncSession, wallet: Wallet) -> dict[str, Any]:
     res = await session.execute(
         select(LedgerAccount, WalletBalance)
@@ -150,6 +222,7 @@ async def serialize_wallet(session: AsyncSession, wallet: Wallet) -> dict[str, A
 
     total_minor = available_minor + held_minor
     limits = await session.get(TransactionLimit, wallet.id)
+    daily_spent, monthly_spent = await get_wallet_limit_usage(session, wallet.id)
 
     return {
         "id": str(wallet.id),
@@ -173,6 +246,10 @@ async def serialize_wallet(session: AsyncSession, wallet: Wallet) -> dict[str, A
             "daily_limit_minor": limits.daily_limit_minor if limits else 0,
             "monthly_limit_minor": limits.monthly_limit_minor if limits else 0,
             "require_step_up_above_minor": limits.require_step_up_above_minor if limits else 0,
+            "daily_spent_minor": daily_spent,
+            "monthly_spent_minor": monthly_spent,
+            "daily_spent_formatted": format_minor(daily_spent, wallet.currency),
+            "monthly_spent_formatted": format_minor(monthly_spent, wallet.currency),
         },
         "created_at": wallet.created_at.isoformat(),
         "updated_at": wallet.updated_at.isoformat(),

@@ -1,7 +1,7 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Integer, String
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -24,11 +24,22 @@ class User(Base):
             "status IN ('PENDING_VERIFICATION','ACTIVE','LOCKED','SUSPENDED')",
             name="chk_users_status",
         ),
+        CheckConstraint(
+            "pay_handle IS NULL OR pay_handle ~ '^[a-z0-9][a-z0-9._-]{2,35}$'",
+            name="chk_users_pay_handle_format",
+        ),
+        Index(
+            "uq_users_pay_handle_lower",
+            text("lower(pay_handle)"),
+            unique=True,
+            postgresql_where=text("pay_handle IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     phone: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    pay_handle: Mapped[str | None] = mapped_column(String(40), nullable=True)
     full_name: Mapped[str] = mapped_column(String(150), nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False, default=UserRole.CUSTOMER.value)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default=UserStatus.ACTIVE.value)

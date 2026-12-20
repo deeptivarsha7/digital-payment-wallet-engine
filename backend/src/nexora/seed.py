@@ -32,9 +32,24 @@ from nexora.modules.wallet.service import create_wallet_for_user, get_default_wa
 
 
 async def _ensure_flagship_demo_extensions(db: AsyncSession) -> None:
-    """Idempotently add multi-currency USD vault, beneficiary favorite, and sample QR link on upgraded DBs."""
+    """Idempotently add multi-currency USD vault, beneficiary favorite, handles, default bank, and sample QR link."""
+    for mail, default_handle in (
+        ("admin@nexora.dev", "admin"),
+        ("aarav@nexora.dev", "aarav"),
+        ("diya@nexora.dev", "diya"),
+        ("merchant@nexora.dev", "merchant"),
+    ):
+        u_row = (await db.execute(select(User).where(User.email == mail))).scalar_one_or_none()
+        if u_row is not None and not u_row.pay_handle:
+            u_row.pay_handle = default_handle
+
     aarav = (await db.execute(select(User).where(User.email == "aarav@nexora.dev"))).scalar_one_or_none()
     diya = (await db.execute(select(User).where(User.email == "diya@nexora.dev"))).scalar_one_or_none()
+    if aarav is not None:
+        pm_res = await db.execute(select(PaymentMethod).where(PaymentMethod.user_id == aarav.id))
+        pms = pm_res.scalars().all()
+        if pms and not any(p.is_default for p in pms):
+            pms[0].is_default = True
     merchant_x = (
         await db.execute(select(Merchant).where(Merchant.merchant_code == "MRC-NEXORA01"))
     ).scalar_one_or_none()
@@ -133,17 +148,18 @@ async def seed_demo_data() -> None:
             return
 
         users_spec = [
-            ("admin@nexora.dev", "+919000000001", "Nexora Operations Admin", UserRole.SUPER_ADMIN.value, "Admin@123456"),
-            ("aarav@nexora.dev", "+919876543210", "Aarav Sharma (User A)", UserRole.CUSTOMER.value, "Demo@123456"),
-            ("diya@nexora.dev", "+919876543211", "Diya Patel (User B)", UserRole.CUSTOMER.value, "Demo@123456"),
-            ("merchant@nexora.dev", "+919876543212", "Merchant X Owner", UserRole.MERCHANT.value, "Demo@123456"),
+            ("admin@nexora.dev", "+919000000001", "admin", "Nexora Operations Admin", UserRole.SUPER_ADMIN.value, "Admin@123456"),
+            ("aarav@nexora.dev", "+919876543210", "aarav", "Aarav Sharma (User A)", UserRole.CUSTOMER.value, "Demo@123456"),
+            ("diya@nexora.dev", "+919876543211", "diya", "Diya Patel (User B)", UserRole.CUSTOMER.value, "Demo@123456"),
+            ("merchant@nexora.dev", "+919876543212", "merchant", "Merchant X Owner", UserRole.MERCHANT.value, "Demo@123456"),
         ]
 
         created: dict[str, User] = {}
-        for email, phone, name, role, pwd in users_spec:
+        for email, phone, handle, name, role, pwd in users_spec:
             u = User(
                 email=email,
                 phone=phone,
+                pay_handle=handle,
                 full_name=name,
                 role=role,
                 status="ACTIVE",
@@ -164,6 +180,7 @@ async def seed_demo_data() -> None:
                 label="HDFC Bank Savings",
                 masked_identifier="HDFC •••• 4821",
                 provider_token=f"tok_sim_{secrets.token_hex(8)}",
+                is_default=True,
             )
         )
         db.add(
@@ -173,6 +190,7 @@ async def seed_demo_data() -> None:
                 label="Visa Debit Card",
                 masked_identifier="VISA •••• 9012",
                 provider_token=f"tok_sim_{secrets.token_hex(8)}",
+                is_default=False,
             )
         )
         db.add(
@@ -182,6 +200,7 @@ async def seed_demo_data() -> None:
                 label="ICICI Bank Current",
                 masked_identifier="ICICI •••• 7731",
                 provider_token=f"tok_sim_{secrets.token_hex(8)}",
+                is_default=True,
             )
         )
 

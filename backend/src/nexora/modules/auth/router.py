@@ -33,6 +33,7 @@ from nexora.core.security import (
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.models import UserCredential, UserSession
+from nexora.modules.auth.pin_service import set_user_transaction_pin, verify_transaction_pin_for_user
 from nexora.modules.auth.schemas import (
     ChangePasswordRequest,
     LoginRequest,
@@ -41,11 +42,14 @@ from nexora.modules.auth.schemas import (
     PasswordResetRequest,
     RefreshRequest,
     RegisterRequest,
+    SetupPinRequest,
     StepUpRequest,
+    TogglePinRequirementRequest,
     VerifyOtpRequest,
 )
 from nexora.modules.notification.models import Notification
 from nexora.modules.user.models import User
+from nexora.modules.user.resolver import generate_unique_pay_handle
 from nexora.modules.wallet.service import create_wallet_for_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication & Security"])
@@ -108,17 +112,20 @@ def _verify_csrf_double_submit(request: Request) -> None:
         raise AuthorizationError("CSRF_TOKEN_INVALID", "Missing or invalid CSRF protection token.")
 
 
-def _user_summary(user: User, mfa_enabled: bool = False) -> dict:
+def _user_summary(user: User, cred: UserCredential | None = None, *, mfa_enabled: bool = False) -> dict:
     return {
         "id": str(user.id),
         "email": user.email,
         "phone": user.phone,
+        "pay_handle": user.pay_handle,
         "full_name": user.full_name,
         "role": user.role,
         "status": user.status,
         "email_verified": user.email_verified,
         "phone_verified": user.phone_verified,
-        "mfa_enabled": mfa_enabled,
+        "mfa_enabled": bool(cred.mfa_enabled) if cred is not None else mfa_enabled,
+        "has_transaction_pin": bool(cred and cred.transaction_pin_hash),
+        "require_pin_on_payments": bool(cred and cred.require_pin_on_payments),
         "created_at": user.created_at.isoformat(),
     }
 
@@ -148,10 +155,12 @@ async def register(
     now = datetime.now(UTC)
     email_otp = generate_numeric_otp(6)
     phone_otp = generate_numeric_otp(6)
+    generated_handle = await generate_unique_pay_handle(db, email_norm.split("@")[0])
 
     user = User(
         email=email_norm,
         phone=phone_norm,
+        pay_handle=generated_handle,
         full_name=body.full_name.strip(),
         role=UserRole.CUSTOMER.value,
         status=UserStatus.ACTIVE.value,
@@ -223,7 +232,7 @@ async def register(
     csrf_token = generate_opaque_token(24)
     _set_auth_cookies(response, refresh_token=raw_refresh, csrf_token=csrf_token, settings=settings)
     resp = {
-        "user": _user_summary(user, mfa_enabled=False),
+        "user": _user_summary(user, cred),
         "default_wallet_id": str(wallet.id),
         "default_wallet_reference": wallet.wallet_reference,
         "access_token": access_token,
@@ -349,7 +358,7 @@ async def login(
     csrf_token = generate_opaque_token(24)
     _set_auth_cookies(response, refresh_token=raw_refresh, csrf_token=csrf_token, settings=settings)
     return {
-        "user": _user_summary(user, mfa_enabled=cred.mfa_enabled),
+        "user": _user_summary(user, cred),
         "access_token": access_token,
         "csrf_token": csrf_token,
         "token_type": "bearer",
@@ -743,13 +752,101 @@ async def disable_mfa(
     return {"mfa_enabled": False}
 
 
+@router.post("/pin/setup")
+async def setup_transaction_pin(
+    body: SetupPinRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    await rate_limiter.check_and_increment(
+        f"auth:pin-setup:{auth.user.id}", limit=8, window_seconds=300, fail_closed=True
+    )
+    cred = await db.get(UserCredential, auth.user.id)
+    assert cred is not None
+    authorized = False
+    if body.current_password and verify_password(body.current_password, cred.password_hash):
+        authorized = True
+    elif body.current_pin and cred.transaction_pin_hash:
+        authorized = await verify_transaction_pin_for_user(
+            db,
+            user_id=auth.user.id,
+            user_role=auth.role.value,
+            raw_pin=body.current_pin,
+            ip_address=auth.ip_address,
+        )
+    if not authorized:
+        raise AuthenticationError(
+            "PIN_SETUP_AUTH_FAILED",
+            "Confirm your account password (or current Transaction PIN) to update your PIN.",
+        )
+    await set_user_transaction_pin(
+        db,
+        user_id=auth.user.id,
+        user_role=auth.role.value,
+        new_pin=body.pin,
+        enable_for_payments=body.enable_for_payments,
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {
+        "has_transaction_pin": True,
+        "require_pin_on_payments": cred.require_pin_on_payments,
+    }
+
+
+@router.post("/pin/toggle")
+async def toggle_transaction_pin_requirement(
+    body: TogglePinRequirementRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    await rate_limiter.check_and_increment(
+        f"auth:pin-toggle:{auth.user.id}", limit=10, window_seconds=300, fail_closed=True
+    )
+    cred = await db.get(UserCredential, auth.user.id)
+    assert cred is not None
+    if not cred.transaction_pin_hash:
+        raise ValidationError("PIN_NOT_SET", "Set a Transaction PIN first before enabling PIN protection.")
+
+    verified = False
+    if body.password and verify_password(body.password, cred.password_hash):
+        verified = True
+    elif body.pin:
+        verified = await verify_transaction_pin_for_user(
+            db,
+            user_id=auth.user.id,
+            user_role=auth.role.value,
+            raw_pin=body.pin,
+            ip_address=auth.ip_address,
+        )
+    if not verified:
+        raise AuthenticationError("INVALID_CREDENTIALS", "Verify with your Transaction PIN or account password.")
+
+    cred.require_pin_on_payments = body.require_pin_on_payments
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.role.value,
+        action="TRANSACTION_PIN_POLICY_UPDATED",
+        target_type="USER",
+        target_id=str(auth.user.id),
+        new_state={"require_pin_on_payments": body.require_pin_on_payments},
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {
+        "has_transaction_pin": True,
+        "require_pin_on_payments": cred.require_pin_on_payments,
+    }
+
+
 @router.post("/step-up")
 async def issue_step_up_token(
     body: StepUpRequest,
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    """Enforce TOTP when MFA is enabled (no password bypass) or password otherwise for step-up auth."""
+    """Enforce TOTP when MFA is enabled (no password/PIN bypass); otherwise accept password or Transaction PIN."""
     await rate_limiter.check_and_increment(
         f"auth:stepup:{auth.user.id}", limit=10, window_seconds=300, fail_closed=True
     )
@@ -769,6 +866,16 @@ async def issue_step_up_token(
                 "MFA_REQUIRED_FOR_STEP_UP",
                 "A valid TOTP code is required for step-up verification when MFA is enabled.",
             )
+    elif body.pin and cred.transaction_pin_hash:
+        verified = await verify_transaction_pin_for_user(
+            db,
+            user_id=auth.user.id,
+            user_role=auth.role.value,
+            raw_pin=body.pin,
+            ip_address=auth.ip_address,
+        )
+        if verified:
+            await db.commit()
     elif body.password:
         verified = verify_password(body.password, cred.password_hash)
 

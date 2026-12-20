@@ -11,16 +11,20 @@ from nexora.core.enums import RecurringFrequency, RecurringStatus
 from nexora.core.exceptions import AuthorizationError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
+from nexora.modules.notification.models import Notification
 from nexora.modules.recurring.models import RecurringPayment
 from nexora.modules.transfer.service import execute_p2p_transfer
 from nexora.modules.user.models import User
-from nexora.modules.wallet.service import get_default_wallet_for_user
+from nexora.modules.user.resolver import resolve_user_by_identifier
+from nexora.modules.wallet.service import get_default_wallet_for_user, get_owned_wallet
 
 router = APIRouter(prefix="/recurring-payments", tags=["Recurring Payments"])
 
 
 class CreateRecurringRequest(BaseModel):
-    recipient_email: EmailStr
+    recipient_email: EmailStr | None = None
+    recipient_identifier: str | None = Field(default=None, min_length=2, max_length=255)
+    source_wallet_id: uuid.UUID | None = None
     amount_minor: int = Field(gt=0)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     frequency: RecurringFrequency
@@ -77,6 +81,7 @@ async def process_due_recurring_payments(user_id: uuid.UUID | None = None) -> in
                         bypass_risk_velocity=True,
                     )
                 rp.execution_count += 1
+                rp.consecutive_failures = 0
                 rp.last_run_at = now
                 rp.last_error = None
                 if rp.max_executions is not None and rp.execution_count >= rp.max_executions:
@@ -85,8 +90,36 @@ async def process_due_recurring_payments(user_id: uuid.UUID | None = None) -> in
                     rp.next_run_at = _advance_next_run(now, rp.frequency)
                 processed += 1
             except Exception as exc:
+                rp.consecutive_failures += 1
                 rp.last_error = str(exc)[:240]
-                rp.next_run_at = now + timedelta(minutes=15)
+                if rp.consecutive_failures >= 3:
+                    rp.status = RecurringStatus.PAUSED.value
+                    session.add(
+                        Notification(
+                            user_id=rp.user_id,
+                            title="Autopay Schedule Paused",
+                            message=(
+                                f"Recurring payment ({format_minor(rp.amount_minor, rp.currency)} {rp.frequency}) "
+                                f"was paused after 3 failed attempts: {rp.last_error}"
+                            ),
+                            category="RECURRING",
+                            severity="ALERT",
+                        )
+                    )
+                else:
+                    rp.next_run_at = now + timedelta(minutes=15)
+                    session.add(
+                        Notification(
+                            user_id=rp.user_id,
+                            title="Autopay Payment Retrying",
+                            message=(
+                                f"Scheduled payment of {format_minor(rp.amount_minor, rp.currency)} failed "
+                                f"(attempt {rp.consecutive_failures}/3): {rp.last_error}"
+                            ),
+                            category="RECURRING",
+                            severity="WARNING",
+                        )
+                    )
         await session.commit()
     return processed
 
@@ -122,6 +155,7 @@ async def list_recurring(
                 "status": r.status,
                 "execution_count": r.execution_count,
                 "max_executions": r.max_executions,
+                "consecutive_failures": r.consecutive_failures,
                 "next_run_at": r.next_run_at.isoformat(),
                 "last_run_at": r.last_run_at.isoformat() if r.last_run_at else None,
                 "last_error": r.last_error,
@@ -140,14 +174,25 @@ async def create_recurring(
     spec = validate_currency(body.currency)
     validate_positive_minor(body.amount_minor)
 
-    rec_res = await db.execute(select(User).where(User.email == body.recipient_email.strip().lower()))
-    recipient = rec_res.scalar_one_or_none()
+    if not body.recipient_email and not body.recipient_identifier:
+        raise ValidationError("RECIPIENT_REQUIRED", "Specify recipient_email or recipient_identifier.")
+
+    recipient = await resolve_user_by_identifier(
+        db,
+        email=body.recipient_email,
+        identifier=body.recipient_identifier,
+    )
     if recipient is None:
         raise NotFoundError("RECIPIENT_NOT_FOUND", "Recipient user not found.")
     if recipient.id == auth.user.id:
         raise ValidationError("SELF_RECURRING_INVALID", "Cannot schedule recurring payment to yourself.")
 
-    wallet = await get_default_wallet_for_user(db, user_id=auth.user.id, currency=spec.code)
+    if body.source_wallet_id is not None:
+        wallet = await get_owned_wallet(db, wallet_id=body.source_wallet_id, user_id=auth.user.id)
+        if wallet.currency != spec.code:
+            raise ValidationError("CURRENCY_MISMATCH", f"Selected wallet is {wallet.currency}, not {spec.code}.")
+    else:
+        wallet = await get_default_wallet_for_user(db, user_id=auth.user.id, currency=spec.code)
     now = datetime.now(UTC)
     next_run = now if body.start_immediately else _advance_next_run(now, body.frequency.value)
 
@@ -203,6 +248,9 @@ async def update_recurring_status(
     if action not in action_map:
         raise ValidationError("INVALID_ACTION", "Action must be pause, resume, or cancel.")
     rp.status = action_map[action]
+    if action == "resume":
+        rp.consecutive_failures = 0
+        rp.last_error = None
     rp.updated_at = datetime.now(UTC)
     await db.commit()
     return {"id": str(rp.id), "status": rp.status}
