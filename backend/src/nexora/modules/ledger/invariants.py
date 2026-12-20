@@ -225,6 +225,46 @@ def validate_posting_template(
             )
         return PostingPhase.REFUND if tx_type == TransactionType.REFUND else PostingPhase.REVERSAL
 
+    if tx_type == TransactionType.FX_SELL:
+        if source_wallet_id is None:
+            raise LedgerInvariantError("FX_SELL requires source_wallet_id.")
+        if any(
+            acct.account_type != LedgerAccountType.WALLET_AVAILABLE.value or acct.wallet_id != source_wallet_id
+            for acct, _ in debit_legs
+        ):
+            raise LedgerInvariantError("FX_SELL debit must target source_wallet_id WALLET_AVAILABLE.")
+        principal_credits = [
+            (acct, amt)
+            for acct, amt in credit_legs
+            if acct.account_type != LedgerAccountType.SYSTEM_FEE_REVENUE.value
+        ]
+        if not principal_credits or any(
+            acct.account_type != LedgerAccountType.SYSTEM_FX_LIQUIDITY.value
+            for acct, _ in principal_credits
+        ):
+            raise LedgerInvariantError("FX_SELL principal credit must target SYSTEM_FX_LIQUIDITY.")
+        if sum(amt for _, amt in principal_credits) != amount_minor:
+            raise LedgerInvariantError("FX_SELL liquidity credit must equal principal amount_minor.")
+        return PostingPhase.FX_SELL
+
+    if tx_type == TransactionType.FX_BUY:
+        if destination_wallet_id is None or related_transaction_id is None:
+            raise LedgerInvariantError("FX_BUY requires destination_wallet_id and related_transaction_id.")
+        if fee_minor != 0:
+            raise LedgerInvariantError("FX_BUY must keep fee_minor == 0.")
+        if any(
+            acct.account_type != LedgerAccountType.SYSTEM_FX_LIQUIDITY.value
+            for acct, _ in debit_legs
+        ):
+            raise LedgerInvariantError("FX_BUY debit must target SYSTEM_FX_LIQUIDITY.")
+        if any(
+            acct.account_type != LedgerAccountType.WALLET_AVAILABLE.value
+            or acct.wallet_id != destination_wallet_id
+            for acct, _ in credit_legs
+        ):
+            raise LedgerInvariantError("FX_BUY credit must target destination_wallet_id WALLET_AVAILABLE.")
+        return PostingPhase.FX_BUY
+
     if tx_type == TransactionType.ADJUSTMENT:
         return PostingPhase.ADJUSTMENT
 

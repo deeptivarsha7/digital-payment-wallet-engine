@@ -81,6 +81,7 @@ async def evaluate_outgoing_risk(
             TransactionType.TRANSFER.value,
             TransactionType.WITHDRAWAL.value,
             TransactionType.MERCHANT_PAYMENT.value,
+            TransactionType.FX_SELL.value,
         )
         counted_statuses = (
             TransactionStatus.SUCCEEDED.value,

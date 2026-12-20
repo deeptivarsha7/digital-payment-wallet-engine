@@ -258,6 +258,16 @@ async def handle_event_idempotently(
                 "INFO",
             )
         )
+    elif event_type == "FX_CONVERSION_COMPLETED" and payload.get("user_id"):
+        notifications_to_emit.append(
+            (
+                payload["user_id"],
+                "Currency Exchange Settled",
+                f"Converted {payload.get('source_formatted', '')} to {payload.get('target_formatted', '')} ({payload.get('conversion_reference', '')}).",
+                "FX",
+                "SUCCESS",
+            )
+        )
     elif event_type == "DISPUTE_RAISED" and payload.get("user_id"):
         notifications_to_emit.append(
             (

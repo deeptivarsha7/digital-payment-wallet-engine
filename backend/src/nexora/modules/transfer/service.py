@@ -1,7 +1,8 @@
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.enums import (
@@ -14,6 +15,7 @@ from nexora.core.enums import (
 from nexora.core.exceptions import ConflictError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
 from nexora.core.rate_limit import rate_limiter
+from nexora.modules.contacts.models import Beneficiary
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
 from nexora.modules.ledger.service import (
     LedgerLeg,
@@ -173,6 +175,14 @@ async def execute_p2p_transfer(
     )
 
     risk_res.assessment.transaction_id = tx.id
+    await session.execute(
+        update(Beneficiary)
+        .where(
+            Beneficiary.user_id == sender_user.id,
+            Beneficiary.beneficiary_user_id == recipient.id,
+        )
+        .values(last_paid_at=datetime.now(UTC))
+    )
     response_body = {
         "transaction_id": str(tx.id),
         "reference": tx.reference,

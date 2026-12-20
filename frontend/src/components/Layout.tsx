@@ -1,5 +1,5 @@
-import React from "react";
-import { Link, NavLink, useNavigate } from "react-router-dom";
+import React, { useEffect, useState } from "react";
+import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
   ArrowDownLeft,
@@ -9,15 +9,22 @@ import {
   Building2,
   CalendarClock,
   CreditCard,
+  Globe,
   LayoutDashboard,
   LogOut,
+  Menu,
   RotateCcw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   User,
   Wallet as WalletIcon,
+  X,
 } from "lucide-react";
+import { CommandPalette } from "./CommandPalette";
 import { NexoraLogo } from "./NexoraLogo";
+import { ToastStack } from "./ToastStack";
+import { apiRequest } from "../services/api";
 import { useAuth } from "../context/AuthContext";
 
 const ADMIN_ROLES = new Set(["SUPPORT_AGENT", "FINANCE_OPERATOR", "ADMIN", "SUPER_ADMIN"]);
@@ -27,9 +34,29 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
   subtitle,
   children,
 }) => {
-  const { user, wallets, unreadCount, wsConnected, logout } = useAuth();
+  const { user, wallets, notifications, unreadCount, wsConnected, refreshAll, logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [bellOpen, setBellOpen] = useState(false);
   const primaryWallet = wallets.find((w) => w.is_default) || wallets[0];
+
+  useEffect(() => {
+    setDrawerOpen(false);
+    setBellOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const handleLogout = async () => {
     await logout();
@@ -45,10 +72,24 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <NavLink to="/dashboard" className="brand-mark">
-          <NexoraLogo size={36} darkSurface subtitle="A smarter payment experience." />
-        </NavLink>
+      <div className={`drawer-backdrop ${drawerOpen ? "open" : ""}`} onClick={() => setDrawerOpen(false)} />
+      <aside className={`sidebar ${drawerOpen ? "open" : ""}`}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <NavLink to="/dashboard" className="brand-mark">
+            <NexoraLogo size={36} darkSurface subtitle="A smarter payment experience." />
+          </NavLink>
+          {drawerOpen && (
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(false)}
+              className="mobile-menu-btn"
+              style={{ background: "rgba(255,255,255,0.1)", color: "#fff", borderColor: "rgba(255,255,255,0.18)" }}
+              aria-label="Close navigation menu"
+            >
+              <X size={17} />
+            </button>
+          )}
+        </div>
 
         <div>
           <div className="nav-section-label">Wallet & Payments</div>
@@ -61,6 +102,11 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
             <NavLink to="/wallets" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
               <span style={{ display: "flex", alignItems: "center", gap: 9 }}>
                 <WalletIcon size={16} /> Wallets & Limits
+              </span>
+            </NavLink>
+            <NavLink to="/exchange" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
+              <span style={{ display: "flex", alignItems: "center", gap: 9 }}>
+                <Globe size={16} /> Currency Exchange
               </span>
             </NavLink>
             <NavLink to="/add-money" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
@@ -208,11 +254,30 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
 
       <div className="main-area">
         <header className="topbar">
-          <div>
-            <h1 style={{ margin: 0, fontSize: 18, fontWeight: 700, letterSpacing: "-0.02em" }}>{title}</h1>
-            {subtitle && <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{subtitle}</div>}
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <button
+              type="button"
+              className="mobile-menu-btn"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open navigation menu"
+            >
+              <Menu size={18} />
+            </button>
+            <div>
+              <h1 style={{ margin: 0, fontSize: 18, fontWeight: 700, letterSpacing: "-0.02em" }}>{title}</h1>
+              {subtitle && <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{subtitle}</div>}
+            </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: "6px 11px", fontSize: 12.5, gap: 7 }}
+              onClick={() => setSearchOpen(true)}
+              title="Quick Search (Ctrl+K)"
+            >
+              <Search size={14} /> Search <kbd style={{ fontSize: 10, padding: "1px 5px", background: "#f1f5f9", borderRadius: 4 }}>Ctrl+K</kbd>
+            </button>
             <div className="badge badge-neutral" title="Real-time account update stream">
               <span
                 style={{
@@ -224,19 +289,60 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
               />
               {wsConnected ? "Live" : "Syncing"}
             </div>
-            <Link
-              to="/notifications"
-              className="btn btn-secondary"
-              style={{ padding: "6px 10px", fontSize: 12.5 }}
-              title="Notifications"
-            >
-              <Bell size={14} />
-              {unreadCount > 0 && (
-                <span className="badge badge-info" style={{ padding: "1px 6px", fontSize: 10.5 }}>
-                  {unreadCount}
-                </span>
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "6px 10px", fontSize: 12.5 }}
+                title="Notifications"
+                onClick={() => setBellOpen((o) => !o)}
+              >
+                <Bell size={14} />
+                {unreadCount > 0 && (
+                  <span className="badge badge-info" style={{ padding: "1px 6px", fontSize: 10.5 }}>
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+              {bellOpen && (
+                <div className="nx-popover">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                    <strong style={{ fontSize: 13 }}>Notifications</strong>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiRequest("/notifications/read-all", { method: "POST" });
+                            await refreshAll();
+                          }}
+                          style={{ border: "none", background: "transparent", color: "var(--text-accent)", fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}
+                        >
+                          Mark all read
+                        </button>
+                      )}
+                      <Link to="/notifications" style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 600 }}>
+                        View all
+                      </Link>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
+                    {notifications.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--text-muted)", padding: 12, textAlign: "center" }}>
+                        No alerts yet.
+                      </div>
+                    ) : (
+                      notifications.slice(0, 5).map((n) => (
+                        <div key={n.id} className="surface-inset" style={{ padding: "8px 10px", opacity: n.is_read ? 0.72 : 1 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 700 }}>{n.title}</div>
+                          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>{n.message}</div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
               )}
-            </Link>
+            </div>
             {primaryWallet && (
               <Link
                 to="/wallets"
@@ -259,6 +365,8 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
         </header>
         <main className="page-content">{children}</main>
       </div>
+      <ToastStack />
+      <CommandPalette open={searchOpen} onClose={() => setSearchOpen(false)} />
     </div>
   );
 };

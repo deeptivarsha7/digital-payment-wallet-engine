@@ -154,6 +154,41 @@ async def register_merchant(
     }
 
 
+@merchants_router.get("/payment-links/{reference}")
+async def lookup_payment_link(
+    reference: str,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Resolve a scanned QR or shared payment link reference (MPL-...) for instant checkout preview."""
+    link = (
+        await db.execute(
+            select(MerchantPaymentLink).where(MerchantPaymentLink.reference == reference.strip().upper())
+        )
+    ).scalar_one_or_none()
+    if link is None:
+        raise NotFoundError("PAYMENT_LINK_NOT_FOUND", "Payment link reference was not found.")
+    merchant = await db.get(Merchant, link.merchant_id)
+    if merchant is None:
+        raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant store not found.")
+    return {
+        "id": str(link.id),
+        "reference": link.reference,
+        "merchant_id": str(merchant.id),
+        "merchant_code": merchant.merchant_code,
+        "business_name": merchant.business_name,
+        "category": merchant.category,
+        "merchant_status": merchant.status,
+        "amount_minor": link.amount_minor,
+        "amount_formatted": format_minor(link.amount_minor, link.currency) if link.amount_minor else None,
+        "currency": link.currency,
+        "description": link.description,
+        "qr_payload": link.qr_payload,
+        "status": link.status,
+        "created_at": link.created_at.isoformat(),
+    }
+
+
 @merchants_router.get("/{merchant_id}/payment-links")
 async def list_payment_links(
     merchant_id: uuid.UUID,
@@ -321,6 +356,40 @@ async def settle_merchant_wallet(
     )
     await db.commit()
     return JSONResponse(status_code=201, content=resp)
+
+
+@merchants_router.get("/{merchant_id}/settlements")
+async def list_merchant_settlements(
+    merchant_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    merchant = await db.get(Merchant, merchant_id)
+    if merchant is None:
+        raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
+    if merchant.owner_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
+        raise AuthorizationError("FORBIDDEN", "Not authorized to inspect settlements for this merchant.")
+    res = await db.execute(
+        select(MerchantSettlement)
+        .where(MerchantSettlement.merchant_id == merchant.id)
+        .order_by(MerchantSettlement.created_at.desc())
+        .limit(50)
+    )
+    return {
+        "items": [
+            {
+                "id": str(s.id),
+                "transaction_id": str(s.transaction_id),
+                "bank_reference": s.bank_reference,
+                "amount_minor": s.amount_minor,
+                "amount_formatted": format_minor(s.amount_minor, s.currency),
+                "currency": s.currency,
+                "status": s.status,
+                "created_at": s.created_at.isoformat(),
+            }
+            for s in res.scalars().all()
+        ]
+    }
 
 
 @merchant_payments_router.post("", status_code=201)

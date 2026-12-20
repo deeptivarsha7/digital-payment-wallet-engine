@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { CheckCircle2, Download, ShieldCheck } from "lucide-react";
 import { AppLayout } from "../components/Layout";
+import { QrCodeBox } from "../components/QrCodeBox";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApiError, downloadProtectedFile, newIdempotencyKey } from "../services/api";
@@ -243,11 +244,37 @@ export const TransactionDetailPage: React.FC = () => {
                 <div>{String(detail.metadata?.recipient_name || detail.metadata?.merchant_name || detail.metadata?.bank_label || detail.metadata?.method_label || detail.description || "-")}</div>
               </div>
               <div>
-                <span style={{ color: "#94a3b8" }}>REFUNDED SO FAR</span>
-                <div className="tabular">{detail.refunded_amount_minor} minor ({detail.refunds.length} refunds / {detail.disputes.length} disputes)</div>
+                <span style={{ color: "#94a3b8" }}>REFUNDED / LINKED REF</span>
+                <div className="tabular">
+                  {detail.refunded_amount_minor} minor ({detail.refunds.length} refunds / {detail.disputes.length} disputes)
+                  {detail.related_transaction_id && detail.related_transaction_reference && (
+                    <div>
+                      <Link to={`/transactions/${detail.related_transaction_id}`} className="mono" style={{ color: "#93c5fd", textDecoration: "underline" }}>
+                        Linked: {detail.related_transaction_reference}
+                      </Link>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
+
+          {detail.posting_batches && detail.posting_batches.length > 0 && (
+            <div className="card" style={{ marginBottom: 20 }}>
+              <h3 style={{ margin: "0 0 12px" }}>Verified Double-Entry Posting Batches</h3>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                {detail.posting_batches.map((b) => (
+                  <div key={b.id} className="surface-inset" style={{ padding: "10px 14px", flex: "1 1 220px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                      <span className="badge badge-info">Phase {b.batch_sequence}: {b.posting_phase}</span>
+                      <StatusBadge status={b.status} />
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{b.operation_reference}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="card" style={{ marginBottom: 20 }}>
             <h3 style={{ margin: "0 0 12px" }}>Immutable Ledger Entries</h3>
@@ -753,8 +780,17 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
                 </form>
               )}
               {mfaSecret && (
-                <form onSubmit={enableMfa} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div className="alert alert-info mono" style={{ fontSize: 12 }}>TOTP Secret: {mfaSecret}</div>
+                <form onSubmit={enableMfa} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="surface-inset" style={{ padding: 14, display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+                    <QrCodeBox
+                      value={`otpauth://totp/NexaPay:${encodeURIComponent(user?.email || "account")}?secret=${mfaSecret}&issuer=NexaPay`}
+                      size={156}
+                      caption="Scan with Google Authenticator or Authy"
+                    />
+                    <div className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)", textAlign: "center" }}>
+                      Manual Secret: <strong>{mfaSecret}</strong>
+                    </div>
+                  </div>
                   <div style={{ display: "flex", gap: 8 }}>
                     <input className="input mono" placeholder="6-digit code" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} />
                     <button className="btn btn-primary" type="submit">Enable MFA</button>

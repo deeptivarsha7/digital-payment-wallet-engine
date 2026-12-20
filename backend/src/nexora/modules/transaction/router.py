@@ -18,7 +18,7 @@ from nexora.core.money import format_minor
 from nexora.modules.account.models import LedgerAccount
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.dispute.models import Dispute
-from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
+from nexora.modules.ledger.models import LedgerEntry, LedgerPostingBatch, LedgerTransaction
 from nexora.modules.refund.models import Refund
 from nexora.modules.transaction.models import TransactionStateHistory
 from nexora.modules.wallet.models import Wallet
@@ -136,8 +136,36 @@ async def build_transaction_detail(
         for d in dsp_res.scalars().all()
     ]
 
+    batches_res = await db.execute(
+        select(LedgerPostingBatch)
+        .where(LedgerPostingBatch.transaction_id == tx.id)
+        .order_by(LedgerPostingBatch.batch_sequence.asc())
+    )
+    posting_batches = [
+        {
+            "id": str(b.id),
+            "posting_phase": b.posting_phase,
+            "batch_sequence": b.batch_sequence,
+            "principal_minor": b.principal_minor,
+            "fee_minor": b.fee_minor,
+            "currency": b.currency,
+            "operation_reference": b.operation_reference,
+            "status": b.status,
+            "created_at": b.created_at.isoformat(),
+        }
+        for b in batches_res.scalars().all()
+    ]
+
+    related_tx_ref = None
+    if tx.related_transaction_id is not None:
+        rel_tx = await db.get(LedgerTransaction, tx.related_transaction_id)
+        if rel_tx is not None:
+            related_tx_ref = rel_tx.reference
+
     detail = _serialize_tx_summary(tx, my_wallet_ids)
     detail["ledger_entries"] = ledger_entries
+    detail["posting_batches"] = posting_batches
+    detail["related_transaction_reference"] = related_tx_ref
     detail["ledger_balance_proof"] = {
         "total_debits_minor": total_debits,
         "total_credits_minor": total_credits,

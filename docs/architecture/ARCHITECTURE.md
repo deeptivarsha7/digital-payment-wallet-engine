@@ -3,7 +3,7 @@
 NexaPay is a digital wallet application powered by **Nexora**, an engineered **modular monolith** double-entry ledger core written in **Python 3.12 (FastAPI + SQLAlchemy 2.0 Async + AsyncPG)** backed by **PostgreSQL 18**, **Redis**, **Apache Kafka**, **React 19 + TypeScript**, **Prometheus**, and **Grafana**, operating with a simulated external payment provider (`SimulatorProviderAdapter`).
 
 ## Why Modular Monolith First?
-Financial wallet operations (transfers, holds, refunds, settlements) require strict multi-account ACID atomicity. Splitting transfers across microservices prematurely creates distributed two-phase commit hazards and partial failure windows. Nexora enforces all financial invariants inside a single PostgreSQL transaction while isolating domain boundaries (`auth`, `wallet`, `ledger`, `transfer`, `funding`, `withdrawal`, `merchant`, `refund`, `dispute`, `risk`, `reconciliation`, `outbox`, `audit`, `admin`) so any non-core subsystem can be extracted cleanly later.
+Financial wallet operations (transfers, holds, dual-currency FX swaps, refunds, settlements) require strict multi-account ACID atomicity. Splitting transfers across microservices prematurely creates distributed two-phase commit hazards and partial failure windows. Nexora enforces all financial invariants inside a single PostgreSQL transaction while isolating domain boundaries (`auth`, `contacts`, `wallet`, `fx`, `ledger`, `transfer`, `funding`, `withdrawal`, `merchant`, `refund`, `dispute`, `risk`, `reconciliation`, `outbox`, `audit`, `admin`) so any non-core subsystem can be extracted cleanly later.
 
 ## Six Architectural Layers
 ```mermaid

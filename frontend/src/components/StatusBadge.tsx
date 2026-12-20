@@ -15,6 +15,10 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
       "CAPTURED",
       "MATCHED",
       "COMPLETED",
+      "EXECUTED",
+      "VERIFIED",
+      "EMAIL_VERIFIED",
+      "PHONE_VERIFIED",
       "HEALTHY",
     ].includes(s)
   ) {

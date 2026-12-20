@@ -19,8 +19,10 @@ from nexora.core.rate_limit import rate_limiter
 from nexora.modules.admin.router import router as admin_router
 from nexora.modules.analytics.router import router as analytics_router
 from nexora.modules.auth.router import router as auth_router
+from nexora.modules.contacts.router import router as contacts_router
 from nexora.modules.dispute.router import router as dispute_router
 from nexora.modules.funding.router import router as funding_router
+from nexora.modules.fx.router import router as fx_router
 from nexora.modules.idempotency.service import purge_expired_idempotency_records
 from nexora.modules.merchant.router import merchant_payments_router, merchants_router
 from nexora.modules.notification.router import (
@@ -307,6 +309,8 @@ def create_app() -> FastAPI:
         statements_router,
         notification_router,
         analytics_router,
+        contacts_router,
+        fx_router,
         provider_sim_router,
         admin_router,
     ):

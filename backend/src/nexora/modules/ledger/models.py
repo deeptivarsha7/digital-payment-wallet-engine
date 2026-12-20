@@ -91,7 +91,7 @@ class LedgerPostingBatch(Base):
     __table_args__ = (
         CheckConstraint(
             "posting_phase IN ('CREDIT','TRANSFER','HOLD','CAPTURE','RELEASE','PAYMENT',"
-            "'SETTLEMENT','REFUND','REVERSAL','FEE','ADJUSTMENT')",
+            "'SETTLEMENT','REFUND','REVERSAL','FX_SELL','FX_BUY','FEE','ADJUSTMENT')",
             name="chk_posting_batch_phase",
         ),
         CheckConstraint(

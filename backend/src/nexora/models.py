@@ -4,8 +4,10 @@ from nexora.modules.account.models import LedgerAccount, WalletBalance
 from nexora.modules.analytics.models import SpendingBudget
 from nexora.modules.audit.models import AuditLog
 from nexora.modules.auth.models import UserCredential, UserSession
+from nexora.modules.contacts.models import Beneficiary
 from nexora.modules.dispute.models import Dispute
 from nexora.modules.funding.models import PaymentMethod
+from nexora.modules.fx.models import FxConversion, FxQuote
 from nexora.modules.idempotency.models import IdempotencyRecord
 from nexora.modules.ledger.models import LedgerEntry, LedgerPostingBatch, LedgerTransaction
 from nexora.modules.limits.models import TransactionLimit
@@ -24,7 +26,10 @@ from nexora.modules.wallet.models import TransactionHold, Wallet
 
 __all__ = [
     "AuditLog",
+    "Beneficiary",
     "Dispute",
+    "FxConversion",
+    "FxQuote",
     "IdempotencyRecord",
     "LedgerAccount",
     "LedgerEntry",

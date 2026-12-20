@@ -61,6 +61,7 @@ class LedgerAccountType(StrEnum):
     SYSTEM_EXTERNAL_WITHDRAWAL = "SYSTEM_EXTERNAL_WITHDRAWAL"
     SYSTEM_FEE_REVENUE = "SYSTEM_FEE_REVENUE"
     SYSTEM_SETTLEMENT_CLEARING = "SYSTEM_SETTLEMENT_CLEARING"
+    SYSTEM_FX_LIQUIDITY = "SYSTEM_FX_LIQUIDITY"
     SYSTEM_ADJUSTMENT = "SYSTEM_ADJUSTMENT"
 
 
@@ -71,6 +72,7 @@ ACCOUNT_TYPE_DEFAULTS: dict[LedgerAccountType, tuple[AccountingCategory, NormalB
     LedgerAccountType.SYSTEM_EXTERNAL_FUNDING: (AccountingCategory.ASSET, NormalBalance.DEBIT),
     LedgerAccountType.SYSTEM_EXTERNAL_WITHDRAWAL: (AccountingCategory.ASSET, NormalBalance.DEBIT),
     LedgerAccountType.SYSTEM_SETTLEMENT_CLEARING: (AccountingCategory.ASSET, NormalBalance.DEBIT),
+    LedgerAccountType.SYSTEM_FX_LIQUIDITY: (AccountingCategory.ASSET, NormalBalance.DEBIT),
     LedgerAccountType.SYSTEM_ADJUSTMENT: (AccountingCategory.EQUITY, NormalBalance.CREDIT),
 }
 
@@ -91,6 +93,8 @@ class TransactionType(StrEnum):
     HOLD = "HOLD"
     HOLD_RELEASE = "HOLD_RELEASE"
     HOLD_CAPTURE = "HOLD_CAPTURE"
+    FX_SELL = "FX_SELL"
+    FX_BUY = "FX_BUY"
     ADJUSTMENT = "ADJUSTMENT"
 
 
@@ -104,6 +108,8 @@ class PostingPhase(StrEnum):
     SETTLEMENT = "SETTLEMENT"
     REFUND = "REFUND"
     REVERSAL = "REVERSAL"
+    FX_SELL = "FX_SELL"
+    FX_BUY = "FX_BUY"
     FEE = "FEE"
     ADJUSTMENT = "ADJUSTMENT"
 
@@ -303,5 +309,6 @@ class SpendingCategory(StrEnum):
     TRAVEL = "TRAVEL"
     FUNDING = "FUNDING"
     WITHDRAWAL = "WITHDRAWAL"
+    FX_EXCHANGE = "FX_EXCHANGE"
     REFUND = "REFUND"
     OTHER = "OTHER"

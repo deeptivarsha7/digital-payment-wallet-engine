@@ -1,15 +1,23 @@
 import React, { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { Copy, QrCode, RefreshCw, Send } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { BookmarkPlus, CheckCircle2, Copy, QrCode, RefreshCw, Send, Star, Trash2 } from "lucide-react";
 import { AppLayout } from "../components/Layout";
+import { QrCodeBox } from "../components/QrCodeBox";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { StepUpModal } from "../components/StepUpModal";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApiError, newIdempotencyKey } from "../services/api";
-import type { MerchantItem, PaymentMethod, PaymentRequestItem } from "../types";
+import type {
+  BeneficiaryItem,
+  MerchantItem,
+  MerchantPaymentLinkLookup,
+  MerchantSettlementItem,
+  PaymentMethod,
+  PaymentRequestItem,
+} from "../types";
 
 export const AddMoneyPage: React.FC = () => {
-  const { wallets, refreshAll } = useAuth();
+  const { wallets, refreshAll, realtimeVersion } = useAuth();
   const [walletId, setWalletId] = useState("");
   const [amount, setAmount] = useState("2000");
   const [methodType, setMethodType] = useState("BANK_ACCOUNT");
@@ -28,6 +36,17 @@ export const AddMoneyPage: React.FC = () => {
       .catch(() => {});
   };
   useEffect(loadMethods, []);
+
+  useEffect(() => {
+    const txId = result?.transaction_id ? String(result.transaction_id) : "";
+    const curStatus = String(result?.status || "").toUpperCase();
+    if (!txId || !["PENDING", "PROCESSING"].includes(curStatus)) return;
+    apiRequest<Record<string, unknown>>(`/transactions/${txId}`)
+      .then((detail) => {
+        setResult((prev) => (prev ? { ...prev, status: detail.status } : prev));
+      })
+      .catch(() => {});
+  }, [realtimeVersion]);
 
   const selectedWallet = wallets.find((w) => w.id === walletId) || wallets[0];
 
@@ -109,28 +128,44 @@ export const AddMoneyPage: React.FC = () => {
             <div>
               <label className="field-label">Amount ({selectedWallet?.currency || "INR"})</label>
               <input className="input tabular" type="number" step="0.01" min="1" value={amount} onChange={(e) => setAmount(e.target.value)} />
-            </div>
-            <div className="grid-2">
-              <div>
-                <label className="field-label">Payment Channel</label>
-                <select className="select" value={methodType} onChange={(e) => setMethodType(e.target.value)}>
-                  <option value="BANK_ACCOUNT">Bank Transfer</option>
-                  <option value="DEBIT_CARD">Debit Card</option>
-                  <option value="UPI_GATEWAY">UPI / Instant Bank</option>
-                </select>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                {["500", "1000", "2500", "5000"].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "4px 10px", fontSize: 12 }}
+                    onClick={() => setAmount(preset)}
+                  >
+                    +{preset}
+                  </button>
+                ))}
               </div>
-              <div>
-                <label className="field-label">Settlement Mode</label>
+            </div>
+            <div>
+              <label className="field-label">Payment Channel</label>
+              <select className="select" value={methodType} onChange={(e) => setMethodType(e.target.value)}>
+                <option value="BANK_ACCOUNT">Bank Transfer (IMPS / NEFT)</option>
+                <option value="DEBIT_CARD">Debit Card (Visa / Mastercard)</option>
+                <option value="UPI_GATEWAY">UPI / Instant Bank Rail</option>
+              </select>
+            </div>
+            <details className="surface-inset" style={{ padding: "10px 12px" }}>
+              <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                Developer &amp; Gateway Simulation Controls (QA)
+              </summary>
+              <div style={{ marginTop: 10 }}>
+                <label className="field-label">Provider Settlement Mode</label>
                 <select className="select" value={simMode} onChange={(e) => setSimMode(e.target.value)}>
                   <option value="SUCCESS">Instant Confirmation</option>
-                  <option value="DELAYED">Delayed Confirmation (1.5s)</option>
+                  <option value="DELAYED">Delayed Confirmation (1.5s Live Webhook)</option>
                   <option value="FAIL">Declined by Bank</option>
                   <option value="UNKNOWN">Pending Reconciliation Test</option>
                   <option value="TIMEOUT">Gateway Timeout</option>
                   <option value="DUPLICATE_WEBHOOK">Duplicate Callback Test</option>
                 </select>
               </div>
-            </div>
+            </details>
             <div style={{ display: "flex", gap: 8 }}>
               <button className="btn btn-primary" type="submit" disabled={loading} style={{ flex: 1 }}>
                 {loading ? "Processing..." : "Add Funds to Wallet"}
@@ -160,14 +195,16 @@ export const AddMoneyPage: React.FC = () => {
               methods.map((m) => (
                 <div
                   key={m.id}
+                  onClick={() => setMethodType(m.method_type)}
                   style={{
                     display: "flex",
                     justifyContent: "space-between",
                     alignItems: "center",
                     padding: "10px 12px",
                     borderRadius: 10,
-                    background: "var(--bg-subtle)",
-                    border: "1px solid var(--border-subtle)",
+                    cursor: "pointer",
+                    background: methodType === m.method_type ? "#eff6ff" : "var(--bg-subtle)",
+                    border: `1px solid ${methodType === m.method_type ? "var(--border-accent)" : "var(--border-subtle)"}`,
                   }}
                 >
                   <div>
@@ -198,7 +235,9 @@ export const AddMoneyPage: React.FC = () => {
 
 export const SendMoneyPage: React.FC = () => {
   const { wallets, refreshAll } = useAuth();
+  const [contacts, setContacts] = useState<BeneficiaryItem[]>([]);
   const [recipientEmail, setRecipientEmail] = useState("");
+  const [verifiedRecipientName, setVerifiedRecipientName] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<Array<{ id: string; full_name: string; email: string }>>([]);
   const [walletId, setWalletId] = useState("");
@@ -208,11 +247,47 @@ export const SendMoneyPage: React.FC = () => {
   const [idemKey, setIdemKey] = useState(newIdempotencyKey);
   const [lastResult, setLastResult] = useState<Record<string, unknown> | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [contactMsg, setContactMsg] = useState<string | null>(null);
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [stepUpReasons, setStepUpReasons] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
   const selectedWallet = wallets.find((w) => w.id === walletId) || wallets[0];
+
+  const loadContacts = () => {
+    apiRequest<{ items: BeneficiaryItem[] }>("/contacts")
+      .then((r) => setContacts(r.items))
+      .catch(() => {});
+  };
+  useEffect(loadContacts, []);
+
+  const saveBeneficiary = async (email: string) => {
+    setErr(null);
+    setContactMsg(null);
+    try {
+      await apiRequest("/contacts", {
+        method: "POST",
+        body: { email, is_favorite: true },
+      });
+      setContactMsg(`Saved ${email} to Trusted Contacts.`);
+      loadContacts();
+    } catch (e2) {
+      setErr(e2 instanceof ApiError ? e2.message : "Could not save beneficiary.");
+    }
+  };
+
+  const toggleFavorite = async (b: BeneficiaryItem) => {
+    await apiRequest(`/contacts/${b.id}`, {
+      method: "PATCH",
+      body: { is_favorite: !b.is_favorite },
+    });
+    loadContacts();
+  };
+
+  const removeContact = async (bId: string) => {
+    await apiRequest(`/contacts/${bId}`, { method: "DELETE" });
+    loadContacts();
+  };
 
   const searchRecipients = async (q: string) => {
     setQuery(q);
@@ -233,6 +308,7 @@ export const SendMoneyPage: React.FC = () => {
   const executeTransfer = async (stepUpToken?: string) => {
     if (!selectedWallet) return;
     setErr(null);
+    setContactMsg(null);
     setLoading(true);
     try {
       const minor = parseMajorToMinorStrict(amount, selectedWallet.currency);
@@ -269,6 +345,36 @@ export const SendMoneyPage: React.FC = () => {
         <div className="card">
           <h3 style={{ margin: "0 0 14px" }}>Transfer Funds</h3>
           {err && <div className="alert alert-error">{err}</div>}
+          {contactMsg && <div className="alert alert-success">{contactMsg}</div>}
+          {contacts.length > 0 && (
+            <div style={{ marginBottom: 14 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-muted)", marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.06em" }}>
+                Quick Pay Trusted Contacts
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {contacts.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{
+                      padding: "6px 11px",
+                      fontSize: 12,
+                      borderColor: recipientEmail === c.email ? "var(--brand-primary)" : undefined,
+                      background: recipientEmail === c.email ? "#eff6ff" : undefined,
+                    }}
+                    onClick={() => {
+                      setRecipientEmail(c.email);
+                      setVerifiedRecipientName(c.nickname || c.full_name);
+                    }}
+                  >
+                    {c.is_favorite && <Star size={12} color="#f59e0b" fill="#f59e0b" />}
+                    {c.nickname || c.full_name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {lastResult && (
             <div className="alert alert-success">
               <div>
@@ -301,6 +407,7 @@ export const SendMoneyPage: React.FC = () => {
                     style={{ padding: "5px 10px", fontSize: 12 }}
                     onClick={() => {
                       setRecipientEmail(u.email);
+                      setVerifiedRecipientName(u.full_name);
                       setSuggestions([]);
                     }}
                   >
@@ -319,15 +426,38 @@ export const SendMoneyPage: React.FC = () => {
             style={{ display: "flex", flexDirection: "column", gap: 12 }}
           >
             <div>
-              <label className="field-label">Recipient Email</label>
-              <input
-                className="input"
-                type="email"
-                required
-                placeholder="recipient@example.com"
-                value={recipientEmail}
-                onChange={(e) => setRecipientEmail(e.target.value)}
-              />
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <label className="field-label">Recipient Email</label>
+                {verifiedRecipientName && (
+                  <span style={{ fontSize: 11.5, color: "var(--color-success)", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <CheckCircle2 size={12} /> Verified: {verifiedRecipientName}
+                  </span>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="input"
+                  type="email"
+                  required
+                  placeholder="recipient@example.com"
+                  value={recipientEmail}
+                  onChange={(e) => {
+                    setRecipientEmail(e.target.value);
+                    setVerifiedRecipientName(null);
+                  }}
+                />
+                {recipientEmail.includes("@") && !contacts.some((c) => c.email === recipientEmail.trim().toLowerCase()) && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "8px 11px", fontSize: 12 }}
+                    onClick={() => void saveBeneficiary(recipientEmail.trim())}
+                    title="Save to Trusted Contacts"
+                  >
+                    <BookmarkPlus size={14} /> Save
+                  </button>
+                )}
+              </div>
             </div>
             <div className="grid-2">
               <div>
@@ -343,6 +473,19 @@ export const SendMoneyPage: React.FC = () => {
               <div>
                 <label className="field-label">Amount ({selectedWallet?.currency || "INR"})</label>
                 <input className="input tabular" type="number" step="0.01" min="0.01" required value={amount} onChange={(e) => setAmount(e.target.value)} />
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  {["250", "500", "1500", "5000"].map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() => setAmount(p)}
+                    >
+                      +{p}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
             <div className="grid-2">
@@ -385,14 +528,62 @@ export const SendMoneyPage: React.FC = () => {
           </form>
         </div>
 
-        <div className="card">
-          <h3 style={{ margin: "0 0 12px" }}>Transfer Protection & Speed</h3>
-          <ul style={{ margin: 0, paddingLeft: 18, color: "var(--text-secondary)", lineHeight: 1.8, fontSize: 13.5 }}>
-            <li><strong>Instant Settlement</strong>: Funds arrive in the recipient’s wallet immediately with zero transfer fees.</li>
-            <li><strong>Duplicate Retry Shield</strong>: Network timeouts or accidental double-taps reuse your protection key so you are never charged twice.</li>
-            <li><strong>High-Value 2FA Check</strong>: Transfers above your threshold or to a brand-new recipient prompt for step-up verification.</li>
-            <li><strong>Permanent Receipt</strong>: Every transfer issues an official PDF receipt and verifiable balance record.</li>
-          </ul>
+        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+          <div className="card">
+            <h3 style={{ margin: "0 0 12px" }}>Saved Beneficiaries</h3>
+            {contacts.length === 0 ? (
+              <div className="surface-inset" style={{ padding: 14, color: "var(--text-muted)", fontSize: 13 }}>
+                No saved beneficiaries yet. Enter any recipient email and click <strong>Save</strong> for 1-tap repeat transfers.
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {contacts.map((c) => (
+                  <div key={c.id} className="surface-inset" style={{ padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                    <div
+                      style={{ cursor: "pointer", flex: 1 }}
+                      onClick={() => {
+                        setRecipientEmail(c.email);
+                        setVerifiedRecipientName(c.nickname || c.full_name);
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>{c.nickname || c.full_name}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{c.masked_email}</div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "5px 8px" }}
+                        onClick={() => void toggleFavorite(c)}
+                        title={c.is_favorite ? "Remove favorite" : "Star favorite"}
+                      >
+                        <Star size={13} color={c.is_favorite ? "#f59e0b" : "#64748b"} fill={c.is_favorite ? "#f59e0b" : "none"} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        style={{ padding: "5px 8px" }}
+                        onClick={() => void removeContact(c.id)}
+                        title="Remove beneficiary"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="card">
+            <h3 style={{ margin: "0 0 12px" }}>Transfer Protection & Speed</h3>
+            <ul style={{ margin: 0, paddingLeft: 18, color: "var(--text-secondary)", lineHeight: 1.8, fontSize: 13.5 }}>
+              <li><strong>Instant Settlement</strong>: Funds arrive in the recipient’s wallet immediately with ₹0 transfer fees.</li>
+              <li><strong>Duplicate Retry Shield</strong>: Network timeouts or accidental double-taps reuse your protection key so you are never charged twice.</li>
+              <li><strong>High-Value 2FA Check</strong>: Transfers above your threshold or to a brand-new recipient prompt for step-up verification.</li>
+              <li><strong>Permanent Receipt</strong>: Every transfer issues an official PDF receipt and verifiable balance record.</li>
+            </ul>
+          </div>
         </div>
       </div>
 
@@ -530,7 +721,7 @@ export const RequestMoneyPage: React.FC = () => {
 };
 
 export const WithdrawPage: React.FC = () => {
-  const { wallets, refreshAll } = useAuth();
+  const { wallets, refreshAll, realtimeVersion } = useAuth();
   const [walletId, setWalletId] = useState("");
   const [amount, setAmount] = useState("1000");
   const [simMode, setSimMode] = useState("SUCCESS");
@@ -539,6 +730,30 @@ export const WithdrawPage: React.FC = () => {
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const selectedWallet = wallets.find((w) => w.id === walletId) || wallets[0];
+
+  useEffect(() => {
+    const txId = result?.transaction_id ? String(result.transaction_id) : "";
+    const curStatus = String(result?.status || "").toUpperCase();
+    if (!txId || !["PENDING", "PROCESSING"].includes(curStatus)) return;
+    apiRequest<Record<string, unknown>>(`/transactions/${txId}`)
+      .then((detail) => {
+        setResult((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: detail.status,
+                hold_status:
+                  detail.status === "SUCCEEDED"
+                    ? "CAPTURED"
+                    : detail.status === "FAILED"
+                      ? "RELEASED"
+                      : prev.hold_status,
+              }
+            : prev
+        );
+      })
+      .catch(() => {});
+  }, [realtimeVersion]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -603,16 +818,34 @@ export const WithdrawPage: React.FC = () => {
             <div>
               <label className="field-label">Amount ({selectedWallet?.currency || "INR"})</label>
               <input className="input tabular" type="number" step="0.01" min="1" required value={amount} onChange={(e) => setAmount(e.target.value)} />
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                {["500", "1000", "2500", "5000"].map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "4px 10px", fontSize: 12 }}
+                    onClick={() => setAmount(p)}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div>
-              <label className="field-label">Payout Settlement Mode</label>
-              <select className="select" value={simMode} onChange={(e) => setSimMode(e.target.value)}>
-                <option value="SUCCESS">Instant Bank Confirmation</option>
-                <option value="FAIL">Bank Decline (Auto-Release Hold)</option>
-                <option value="DELAYED">Delayed Clearing (Hold Active 1.5s)</option>
-                <option value="TIMEOUT">Gateway Timeout (Pending Reconciliation)</option>
-              </select>
-            </div>
+            <details className="surface-inset" style={{ padding: "10px 12px" }}>
+              <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                Payout Gateway Simulation Controls (QA)
+              </summary>
+              <div style={{ marginTop: 10 }}>
+                <label className="field-label">Payout Settlement Mode</label>
+                <select className="select" value={simMode} onChange={(e) => setSimMode(e.target.value)}>
+                  <option value="SUCCESS">Instant Bank Confirmation</option>
+                  <option value="FAIL">Bank Decline (Auto-Release Hold)</option>
+                  <option value="DELAYED">Delayed Clearing (Hold Active 1.5s)</option>
+                  <option value="TIMEOUT">Gateway Timeout (Pending Reconciliation)</option>
+                </select>
+              </div>
+            </details>
             <div style={{ display: "flex", gap: 8 }}>
               <button className="btn btn-primary" type="submit" disabled={loading} style={{ flex: 1 }}>
                 {loading ? "Processing Payout..." : "Withdraw to Bank"}
@@ -648,13 +881,16 @@ export const WithdrawPage: React.FC = () => {
 
 export const MerchantsPage: React.FC = () => {
   const { refreshAll } = useAuth();
+  const [searchParams] = useSearchParams();
   const [merchants, setMerchants] = useState<MerchantItem[]>([]);
   const [selectedMerchantId, setSelectedMerchantId] = useState("");
   const [payAmount, setPayAmount] = useState("500");
-  const [linkRef, setLinkRef] = useState("");
+  const [linkRef, setLinkRef] = useState(searchParams.get("pay") || "");
+  const [resolvedLink, setResolvedLink] = useState<MerchantPaymentLinkLookup | null>(null);
   const [bizName, setBizName] = useState("");
   const [qrAmount, setQrAmount] = useState("750");
   const [createdQr, setCreatedQr] = useState<{ reference: string; qr_payload: string } | null>(null);
+  const [settlements, setSettlements] = useState<MerchantSettlementItem[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -663,10 +899,27 @@ export const MerchantsPage: React.FC = () => {
       .then((r) => {
         setMerchants(r.items);
         if (!selectedMerchantId && r.items[0]) setSelectedMerchantId(r.items[0].id);
+        const mine = r.items.find((m) => m.is_mine);
+        if (mine) {
+          apiRequest<{ items: MerchantSettlementItem[] }>(`/merchants/${mine.id}/settlements`)
+            .then((s) => setSettlements(s.items))
+            .catch(() => {});
+        }
       })
       .catch(() => {});
   };
   useEffect(load, []);
+
+  useEffect(() => {
+    const clean = linkRef.trim().toUpperCase();
+    if (!clean.startsWith("MPL-")) {
+      setResolvedLink(null);
+      return;
+    }
+    apiRequest<MerchantPaymentLinkLookup>(`/merchants/payment-links/${encodeURIComponent(clean)}`)
+      .then(setResolvedLink)
+      .catch(() => setResolvedLink(null));
+  }, [linkRef]);
 
   const payMerchant = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -768,6 +1021,18 @@ export const MerchantsPage: React.FC = () => {
               <label className="field-label">Or Pay via QR Payment Link Reference</label>
               <input className="input mono" placeholder="Optional MPL-... code" value={linkRef} onChange={(e) => setLinkRef(e.target.value)} />
             </div>
+            {resolvedLink && (
+              <div className="surface-inset" style={{ padding: 12, borderColor: "var(--border-accent)", background: "#eff6ff" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                  <strong style={{ fontSize: 13 }}>{resolvedLink.business_name}</strong>
+                  <StatusBadge status={resolvedLink.status} />
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {resolvedLink.description || "QR Payment Checkout"} ·{" "}
+                  <strong>{resolvedLink.amount_formatted || "Custom amount"}</strong>
+                </div>
+              </div>
+            )}
             <button className="btn btn-primary" type="submit">Pay Merchant Now</button>
           </form>
         </div>
@@ -779,19 +1044,69 @@ export const MerchantsPage: React.FC = () => {
             <button className="btn btn-secondary" type="submit">Onboard</button>
           </form>
 
-          {createdQr && (
-            <div className="alert alert-info">
-              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                <QrCode size={18} color="#1d4ed8" />
-                <strong>Active QR Payment Link:</strong> <span className="mono">{createdQr.reference}</span>
+          {createdQr ? (
+            <div className="surface-inset" style={{ padding: 16, display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap" }}>
+              <QrCodeBox
+                value={`${window.location.origin}/merchants?pay=${createdQr.reference}`}
+                size={150}
+                caption={createdQr.reference}
+              />
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                  <QrCode size={17} color="#1d4ed8" />
+                  <strong>Scannable QR Checkout Ready</strong>
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)", wordBreak: "break-all", marginBottom: 10 }}>
+                  {createdQr.qr_payload}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ fontSize: 12, padding: "6px 10px" }}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(`${window.location.origin}/merchants?pay=${createdQr.reference}`);
+                    setMsg(`Copied checkout link for ${createdQr.reference}.`);
+                  }}
+                >
+                  <Copy size={13} /> Copy Checkout URL
+                </button>
               </div>
-              <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
-                {createdQr.qr_payload}
-              </div>
+            </div>
+          ) : (
+            <div className="surface-inset" style={{ padding: 14, fontSize: 12.5, color: "var(--text-muted)" }}>
+              Tip: Try sample seeded QR checkout reference <code className="mono">MPL-NEXORACAFE</code> in the box on the left to preview a verified store invoice.
             </div>
           )}
         </div>
       </div>
+
+      {settlements.length > 0 && (
+        <div className="card" style={{ marginBottom: 22 }}>
+          <h3 style={{ margin: "0 0 12px" }}>My Store Settlement History</h3>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Bank Settlement Ref</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: "right" }}>Settled Amount</th>
+                  <th>Settled At</th>
+                </tr>
+              </thead>
+              <tbody>
+                {settlements.map((s) => (
+                  <tr key={s.id}>
+                    <td className="mono" style={{ color: "var(--text-accent)", fontWeight: 600 }}>{s.bank_reference}</td>
+                    <td><StatusBadge status={s.status} /></td>
+                    <td className="tabular" style={{ textAlign: "right", fontWeight: 700 }}>{s.amount_formatted}</td>
+                    <td style={{ fontSize: 12, color: "var(--text-muted)" }}>{new Date(s.created_at).toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <h3 style={{ margin: "0 0 12px" }}>Merchant Directory & Settlement Dashboard</h3>

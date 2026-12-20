@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   Building2,
   CreditCard,
+  Globe,
   ShieldCheck,
   Wallet as WalletIcon,
 } from "lucide-react";
@@ -14,7 +15,7 @@ import { AppLayout } from "../components/Layout";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest } from "../services/api";
-import type { TransactionItem } from "../types";
+import type { CashflowSummary, PortfolioSummary, TransactionItem } from "../types";
 
 interface SpendingData {
   currency: string;
@@ -32,8 +33,11 @@ interface SpendingData {
 }
 
 export const DashboardPage: React.FC = () => {
-  const { user, wallets, notifications } = useAuth();
+  const { user, wallets, notifications, realtimeVersion } = useAuth();
   const [selectedWalletId, setSelectedWalletId] = useState<string>("");
+  const [portfolioBase, setPortfolioBase] = useState<string>("INR");
+  const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
+  const [cashflow, setCashflow] = useState<CashflowSummary | null>(null);
   const [txs, setTxs] = useState<TransactionItem[]>([]);
   const [spending, setSpending] = useState<SpendingData | null>(null);
   const [budgetCat, setBudgetCat] = useState("TRANSFERS");
@@ -47,15 +51,21 @@ export const DashboardPage: React.FC = () => {
     apiRequest<SpendingData>(`/analytics/spending?currency=${activeWallet.currency}`)
       .then(setSpending)
       .catch(() => {});
+    apiRequest<CashflowSummary>(`/analytics/cashflow?currency=${activeWallet.currency}&days=14`)
+      .then(setCashflow)
+      .catch(() => {});
   };
 
   useEffect(() => {
     apiRequest<{ items: TransactionItem[] }>("/transactions?limit=8")
       .then((res) => setTxs(res.items))
       .catch(() => {});
-  }, [wallets]);
+    apiRequest<PortfolioSummary>(`/analytics/portfolio?base_currency=${portfolioBase}`)
+      .then(setPortfolio)
+      .catch(() => {});
+  }, [wallets, portfolioBase, realtimeVersion]);
 
-  useEffect(loadSpending, [activeWallet]);
+  useEffect(loadSpending, [activeWallet, realtimeVersion]);
 
   const pendingOrUnknown = txs.filter((t) => ["PENDING", "PROCESSING", "UNKNOWN"].includes(t.status));
   const securityAlerts = notifications.filter((n) => n.category === "SECURITY" || n.severity === "ALERT").slice(0, 3);
@@ -147,6 +157,103 @@ export const DashboardPage: React.FC = () => {
           <Link to="/merchants" className="btn btn-secondary">
             <Building2 size={15} /> Pay Merchant
           </Link>
+          <Link to="/exchange" className="btn btn-secondary">
+            <Globe size={15} /> FX Exchange
+          </Link>
+        </div>
+      </div>
+
+      {/* Multi-Currency Portfolio Net Worth & 14-Day Cashflow Chart */}
+      <div className="grid-2" style={{ marginBottom: 22 }}>
+        <div className="card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 16 }}>Multi-Currency Net Worth</h3>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Consolidated at mid-market reference rates</div>
+            </div>
+            <select
+              className="select"
+              style={{ width: 92, padding: "5px 8px", fontSize: 12 }}
+              value={portfolioBase}
+              onChange={(e) => setPortfolioBase(e.target.value)}
+              aria-label="Portfolio valuation base currency"
+            >
+              {["INR", "USD", "EUR", "GBP", "SGD", "AED", "JPY", "BHD"].map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+          </div>
+          <div className="tabular" style={{ fontSize: 28, fontWeight: 800, color: "var(--text-primary)", marginBottom: 12 }}>
+            {portfolio?.total_portfolio_formatted || activeWallet?.total_formatted || "₹0.00"}
+          </div>
+          {portfolio && portfolio.breakdown.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", height: 9, borderRadius: 99, overflow: "hidden", background: "#e2e8f0" }}>
+                {portfolio.breakdown.map((b, idx) => {
+                  const colors = ["#2563eb", "#06b6d4", "#10b981", "#6366f1", "#f59e0b"];
+                  return (
+                    <div
+                      key={b.wallet_id}
+                      style={{
+                        width: `${Math.max(4, b.share_percent)}%`,
+                        background: colors[idx % colors.length],
+                      }}
+                      title={`${b.currency}: ${b.converted_total_formatted} (${b.share_percent}%)`}
+                    />
+                  );
+                })}
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {portfolio.breakdown.map((b) => (
+                  <div key={b.wallet_id} className="surface-inset" style={{ padding: "5px 10px", fontSize: 11.5 }}>
+                    <strong>{b.currency}</strong> {b.native_total_formatted}{" "}
+                    <span style={{ color: "var(--text-muted)" }}>({b.share_percent}%)</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 16 }}>14-Day Cashflow ({activeWallet?.currency || "INR"})</h3>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Settled inflows vs outgoing spend</div>
+            </div>
+            <div style={{ textAlign: "right", fontSize: 11.5 }}>
+              <span style={{ color: "var(--color-success)", fontWeight: 700 }}>+{cashflow?.total_inflow_formatted || "0"}</span>
+              {" · "}
+              <span style={{ color: "var(--text-accent)", fontWeight: 700 }}>-{cashflow?.total_outflow_formatted || "0"}</span>
+            </div>
+          </div>
+          {cashflow && (() => {
+            const maxVal = Math.max(1, ...cashflow.series.map((d) => Math.max(d.inflow_minor, d.outflow_minor)));
+            return (
+              <svg viewBox="0 0 420 118" style={{ width: "100%", height: 118, display: "block" }} role="img" aria-label="14 day cashflow chart">
+                {cashflow.series.map((pt, idx) => {
+                  const xBase = idx * 29 + 10;
+                  const inH = pt.inflow_minor > 0 ? Math.max(5, Math.round((pt.inflow_minor / maxVal) * 82)) : 2;
+                  const outH = pt.outflow_minor > 0 ? Math.max(5, Math.round((pt.outflow_minor / maxVal) * 82)) : 2;
+                  return (
+                    <g key={pt.date}>
+                      <rect x={xBase} y={94 - inH} width={9} height={inH} rx={3} fill="#10b981">
+                        <title>{`${pt.date} Inflow: ${pt.inflow_formatted}`}</title>
+                      </rect>
+                      <rect x={xBase + 11} y={94 - outH} width={9} height={outH} rx={3} fill="#3b82f6">
+                        <title>{`${pt.date} Outflow: ${pt.outflow_formatted}`}</title>
+                      </rect>
+                      {idx % 3 === 0 && (
+                        <text x={xBase + 10} y={110} textAnchor="middle" fontSize="9" fill="#64748b">
+                          {pt.label}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+              </svg>
+            );
+          })()}
         </div>
       </div>
 

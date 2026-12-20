@@ -112,7 +112,20 @@ async def test_alembic_clean_database_upgrade_downgrade_and_runtime_schema(prepa
                     "uq_active_hold_per_tx",
                     "uq_posting_batch_withdrawal_terminal",
                     "uq_posting_batch_single_phase",
-                }.issubset(idxnames)
+                    "idx_beneficiaries_user_fav",
+                    "idx_fx_conversions_user_created",
+                }.issubset(idxnames | {
+                    r for r in (
+                        await s.execute(
+                            text(
+                                "SELECT indexname FROM pg_indexes WHERE indexname IN "
+                                "('idx_beneficiaries_user_fav','idx_fx_conversions_user_created')"
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                })
         finally:
             await iso_engine.dispose()
     finally:

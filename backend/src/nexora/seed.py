@@ -15,6 +15,7 @@ from nexora.core.enums import (
 )
 from nexora.core.security import hash_password
 from nexora.modules.auth.models import UserCredential
+from nexora.modules.contacts.models import Beneficiary
 from nexora.modules.funding.models import PaymentMethod
 from nexora.modules.ledger.service import (
     LedgerLeg,
@@ -22,7 +23,8 @@ from nexora.modules.ledger.service import (
     get_wallet_accounts,
     post_double_entry_transaction,
 )
-from nexora.modules.merchant.models import Merchant
+from nexora.modules.merchant.models import Merchant, MerchantPaymentLink
+from nexora.modules.notification.models import Notification
 from nexora.modules.user.models import User
 from nexora.modules.wallet.service import create_wallet_for_user, get_default_wallet_for_user
 
@@ -89,17 +91,81 @@ async def seed_demo_data() -> None:
             )
         )
 
-        # Register Merchant X ("Nexora Commerce Store")
+        # Register Merchant X ("Nexora Commerce Store") & active QR payment link
         merch_owner = created["merchant@nexora.dev"]
         merch_wallet = await get_default_wallet_for_user(db, user_id=merch_owner.id, currency="INR")
+        merchant_x = Merchant(
+            owner_user_id=merch_owner.id,
+            wallet_id=merch_wallet.id,
+            merchant_code="MRC-NEXORA01",
+            business_name="Merchant X — Nexora Electronics",
+            category="MERCHANT_RETAIL",
+            status="ACTIVE",
+        )
+        db.add(merchant_x)
+        await db.flush()
         db.add(
-            Merchant(
-                owner_user_id=merch_owner.id,
-                wallet_id=merch_wallet.id,
-                merchant_code="MRC-NEXORA01",
-                business_name="Merchant X — Nexora Electronics",
-                category="MERCHANT_RETAIL",
+            MerchantPaymentLink(
+                merchant_id=merchant_x.id,
+                reference="MPL-NEXORACAFE",
+                amount_minor=45_000,
+                currency="INR",
+                description="Smart Desk Lamp & USB-C Hub",
+                qr_payload="nxpay://pay?mc=MRC-NEXORA01&ref=MPL-NEXORACAFE&cu=INR&am=45000",
                 status="ACTIVE",
+            )
+        )
+
+        # Multi-currency USD wallet + saved favorite beneficiaries for User A
+        usd_a = await create_wallet_for_user(
+            db,
+            user_id=created["aarav@nexora.dev"].id,
+            currency="USD",
+            label="Global USD Vault",
+            is_default=False,
+        )
+        usd_a_avail, _ = await get_wallet_accounts(db, usd_a.id)
+        sys_usd_a = await ensure_system_accounts(db, "USD", shard_key=usd_a.id)
+        await post_double_entry_transaction(
+            db,
+            tx_type=TransactionType.FUNDING,
+            status=TransactionStatus.SUCCEEDED,
+            currency="USD",
+            amount_minor=25_000,
+            legs=[
+                LedgerLeg(
+                    account_id=sys_usd_a[LedgerAccountType.SYSTEM_EXTERNAL_FUNDING].id,
+                    entry_type=EntryType.DEBIT,
+                    amount_minor=25_000,
+                    description="Demo seed USD funding",
+                ),
+                LedgerLeg(
+                    account_id=usd_a_avail.id,
+                    entry_type=EntryType.CREDIT,
+                    amount_minor=25_000,
+                    description="Initial USD vault balance $250.00",
+                ),
+            ],
+            initiator_user_id=created["aarav@nexora.dev"].id,
+            destination_wallet_id=usd_a.id,
+            category="FUNDING",
+            description="Initial USD multi-currency vault opening balance",
+        )
+        db.add(
+            Beneficiary(
+                user_id=created["aarav@nexora.dev"].id,
+                beneficiary_user_id=created["diya@nexora.dev"].id,
+                nickname="Diya (Splitwise & Rent)",
+                is_favorite=True,
+            )
+        )
+        db.add(
+            Notification(
+                user_id=created["aarav@nexora.dev"].id,
+                title="Multi-Currency Vault Active",
+                message="Your INR and USD wallets are funded and ready for instant transfers or FX conversion.",
+                category="SYSTEM",
+                severity="SUCCESS",
             )
         )
 

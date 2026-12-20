@@ -38,6 +38,7 @@ SYSTEM_ACCOUNT_TYPES: tuple[LedgerAccountType, ...] = (
     LedgerAccountType.SYSTEM_EXTERNAL_WITHDRAWAL,
     LedgerAccountType.SYSTEM_FEE_REVENUE,
     LedgerAccountType.SYSTEM_SETTLEMENT_CLEARING,
+    LedgerAccountType.SYSTEM_FX_LIQUIDITY,
     LedgerAccountType.SYSTEM_ADJUSTMENT,
 )
 
@@ -70,6 +71,7 @@ SHARDED_CLEARING_TYPES: frozenset[LedgerAccountType] = frozenset(
         LedgerAccountType.SYSTEM_EXTERNAL_FUNDING,
         LedgerAccountType.SYSTEM_EXTERNAL_WITHDRAWAL,
         LedgerAccountType.SYSTEM_SETTLEMENT_CLEARING,
+        LedgerAccountType.SYSTEM_FX_LIQUIDITY,
     }
 )
 CLEARING_SHARD_COUNT = 8

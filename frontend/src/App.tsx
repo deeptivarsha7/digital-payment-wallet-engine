@@ -5,6 +5,7 @@ import { AuthProvider, useAuth } from "./context/AuthContext";
 import { AdminConsolePage } from "./pages/AdminConsolePage";
 import { LoginPage, RegisterPage, ResetPasswordPage } from "./pages/AuthPages";
 import { DashboardPage } from "./pages/DashboardPage";
+import { FxExchangePage } from "./pages/FxExchangePage";
 import { LandingPage } from "./pages/LandingPage";
 import {
   DisputesPage,
@@ -46,6 +47,7 @@ export const App: React.FC = () => {
 
           <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
           <Route path="/wallets" element={<ProtectedRoute><WalletsPage /></ProtectedRoute>} />
+          <Route path="/exchange" element={<ProtectedRoute><FxExchangePage /></ProtectedRoute>} />
           <Route path="/add-money" element={<ProtectedRoute><AddMoneyPage /></ProtectedRoute>} />
           <Route path="/send" element={<ProtectedRoute><SendMoneyPage /></ProtectedRoute>} />
           <Route path="/requests" element={<ProtectedRoute><RequestMoneyPage /></ProtectedRoute>} />

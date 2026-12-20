@@ -169,5 +169,17 @@ describe("StatusBadge explicit financial states", () => {
     expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "PROCESSING" }))).toContain("badge-warning");
     expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "UNKNOWN" }))).toContain("badge-warning");
     expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "FAILED" }))).toContain("badge-danger");
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "EXECUTED" }))).toContain("badge-success");
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "VERIFIED" }))).toContain("badge-success");
+  });
+});
+
+describe("QR code generation library compatibility", () => {
+  it("encodes NexaPay QR checkout and TOTP payloads cleanly as PNG data URIs", async () => {
+    const QRCode = (await import("qrcode")).default;
+    const checkoutUri = await QRCode.toDataURL("http://localhost:5173/merchants?pay=MPL-NEXORACAFE");
+    const totpUri = await QRCode.toDataURL("otpauth://totp/NexaPay:user@nexora.dev?secret=JBSWY3DPEHPK3PXP&issuer=NexaPay");
+    expect(checkoutUri).toMatch(/^data:image\/png;base64,/);
+    expect(totpUri).toMatch(/^data:image\/png;base64,/);
   });
 });

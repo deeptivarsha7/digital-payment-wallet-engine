@@ -36,6 +36,8 @@ PG_INVARIANT_STATEMENTS: list[str] = [
            OR (v_tx_type = 'MERCHANT_SETTLEMENT' AND NEW.posting_phase <> 'SETTLEMENT')
            OR (v_tx_type = 'REFUND' AND NEW.posting_phase <> 'REFUND')
            OR (v_tx_type = 'REVERSAL' AND NEW.posting_phase <> 'REVERSAL')
+           OR (v_tx_type = 'FX_SELL' AND NEW.posting_phase <> 'FX_SELL')
+           OR (v_tx_type = 'FX_BUY' AND NEW.posting_phase <> 'FX_BUY')
            OR (v_tx_type = 'ADJUSTMENT' AND NEW.posting_phase <> 'ADJUSTMENT') THEN
             RAISE EXCEPTION 'Posting phase % is invalid for transaction type %', NEW.posting_phase, v_tx_type;
         END IF;

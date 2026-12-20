@@ -94,8 +94,22 @@ export interface TransactionItem {
   completed_at?: string | null;
 }
 
+export interface PostingBatchItem {
+  id: string;
+  posting_phase: string;
+  batch_sequence: number;
+  principal_minor: number;
+  fee_minor: number;
+  currency: string;
+  operation_reference: string;
+  status: string;
+  created_at: string;
+}
+
 export interface TransactionDetail extends TransactionItem {
   ledger_entries: LedgerEntryItem[];
+  posting_batches?: PostingBatchItem[];
+  related_transaction_reference?: string | null;
   ledger_balance_proof: {
     total_debits_minor: number;
     total_credits_minor: number;
@@ -118,6 +132,136 @@ export interface TransactionDetail extends TransactionItem {
     status: string;
     created_at: string;
   }>;
+}
+
+export interface BeneficiaryItem {
+  id: string;
+  beneficiary_user_id: string;
+  full_name: string;
+  email: string;
+  masked_email: string;
+  nickname?: string | null;
+  is_favorite: boolean;
+  is_verified: boolean;
+  last_paid_at?: string | null;
+  created_at: string;
+}
+
+export interface FxRateBoardItem {
+  currency: string;
+  name: string;
+  symbol: string;
+  minor_unit_digits: number;
+  rate_from_base: string;
+  inverse_to_base: string;
+}
+
+export interface FxQuoteResponse {
+  id: string;
+  quote_reference: string;
+  source_currency: string;
+  target_currency: string;
+  gross_source_minor: number;
+  gross_source_formatted: string;
+  fee_minor: number;
+  fee_formatted: string;
+  net_source_minor: number;
+  net_source_formatted: string;
+  target_amount_minor: number;
+  target_amount_formatted: string;
+  exchange_rate: string;
+  fee_bps: number;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface FxConversionHistoryItem {
+  id: string;
+  conversion_reference: string;
+  source_currency: string;
+  target_currency: string;
+  gross_source_minor: number;
+  gross_source_formatted: string;
+  fee_minor: number;
+  fee_formatted: string;
+  target_amount_minor: number;
+  target_amount_formatted: string;
+  exchange_rate: string;
+  sell_transaction_id: string;
+  buy_transaction_id: string;
+  created_at: string;
+}
+
+export interface PortfolioBreakdownItem {
+  wallet_id: string;
+  wallet_reference: string;
+  label: string;
+  currency: string;
+  status: string;
+  native_total_minor: number;
+  native_total_formatted: string;
+  converted_total_minor: number;
+  converted_total_formatted: string;
+  rate_to_base: string;
+  share_percent: number;
+}
+
+export interface PortfolioSummary {
+  base_currency: string;
+  total_available_minor: number;
+  total_available_formatted: string;
+  total_portfolio_minor: number;
+  total_portfolio_formatted: string;
+  breakdown: PortfolioBreakdownItem[];
+}
+
+export interface CashflowPoint {
+  date: string;
+  label: string;
+  inflow_minor: number;
+  outflow_minor: number;
+  inflow_formatted: string;
+  outflow_formatted: string;
+}
+
+export interface CashflowSummary {
+  currency: string;
+  days: number;
+  total_inflow_minor: number;
+  total_inflow_formatted: string;
+  total_outflow_minor: number;
+  total_outflow_formatted: string;
+  net_flow_minor: number;
+  series: CashflowPoint[];
+}
+
+export interface MerchantPaymentLinkLookup {
+  id: string;
+  reference: string;
+  merchant_id: string;
+  merchant_code: string;
+  business_name: string;
+  category: string;
+  merchant_status: string;
+  amount_minor?: number | null;
+  amount_formatted?: string | null;
+  currency: string;
+  description?: string | null;
+  qr_payload: string;
+  status: string;
+  created_at: string;
+}
+
+export interface MerchantSettlementItem {
+  id: string;
+  transaction_id: string;
+  bank_reference: string;
+  amount_minor: number;
+  amount_formatted: string;
+  currency: string;
+  status: string;
+  created_at: string;
 }
 
 export interface PaymentMethod {

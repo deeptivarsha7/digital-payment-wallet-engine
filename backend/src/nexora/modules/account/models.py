@@ -24,7 +24,7 @@ class LedgerAccount(Base):
     __table_args__ = (
         CheckConstraint(
             "account_type IN ('WALLET_AVAILABLE','WALLET_HELD','SYSTEM_EXTERNAL_FUNDING',"
-            "'SYSTEM_EXTERNAL_WITHDRAWAL','SYSTEM_FEE_REVENUE','SYSTEM_SETTLEMENT_CLEARING','SYSTEM_ADJUSTMENT')",
+            "'SYSTEM_EXTERNAL_WITHDRAWAL','SYSTEM_FEE_REVENUE','SYSTEM_SETTLEMENT_CLEARING','SYSTEM_FX_LIQUIDITY','SYSTEM_ADJUSTMENT')",
             name="chk_ledger_account_type",
         ),
         CheckConstraint(
@@ -41,7 +41,7 @@ class LedgerAccount(Base):
         ),
         CheckConstraint(
             "(account_type IN ('WALLET_AVAILABLE','WALLET_HELD') AND accounting_category = 'LIABILITY' AND normal_balance = 'CREDIT') "
-            "OR (account_type IN ('SYSTEM_EXTERNAL_FUNDING','SYSTEM_EXTERNAL_WITHDRAWAL','SYSTEM_SETTLEMENT_CLEARING') AND accounting_category = 'ASSET' AND normal_balance = 'DEBIT') "
+            "OR (account_type IN ('SYSTEM_EXTERNAL_FUNDING','SYSTEM_EXTERNAL_WITHDRAWAL','SYSTEM_SETTLEMENT_CLEARING','SYSTEM_FX_LIQUIDITY') AND accounting_category = 'ASSET' AND normal_balance = 'DEBIT') "
             "OR (account_type = 'SYSTEM_FEE_REVENUE' AND accounting_category = 'REVENUE' AND normal_balance = 'CREDIT') "
             "OR (account_type = 'SYSTEM_ADJUSTMENT' AND accounting_category = 'EQUITY' AND normal_balance = 'CREDIT')",
             name="chk_ledger_acct_category_normal_map",
