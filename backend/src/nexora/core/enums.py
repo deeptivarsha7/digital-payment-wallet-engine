@@ -94,6 +94,20 @@ class TransactionType(StrEnum):
     ADJUSTMENT = "ADJUSTMENT"
 
 
+class PostingPhase(StrEnum):
+    CREDIT = "CREDIT"
+    TRANSFER = "TRANSFER"
+    HOLD = "HOLD"
+    CAPTURE = "CAPTURE"
+    RELEASE = "RELEASE"
+    PAYMENT = "PAYMENT"
+    SETTLEMENT = "SETTLEMENT"
+    REFUND = "REFUND"
+    REVERSAL = "REVERSAL"
+    FEE = "FEE"
+    ADJUSTMENT = "ADJUSTMENT"
+
+
 class TransactionStatus(StrEnum):
     CREATED = "CREATED"
     PENDING = "PENDING"

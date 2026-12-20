@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { CheckCircle2, Download, ShieldCheck } from "lucide-react";
 import { AppLayout } from "../components/Layout";
-import { StatusBadge, toMinor } from "../components/StatusBadge";
+import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApiError, downloadProtectedFile, newIdempotencyKey } from "../services/api";
 import type { ActiveSessionItem, TransactionDetail, TransactionItem } from "../types";
@@ -333,16 +333,17 @@ export const RefundsPage: React.FC = () => {
     setErr(null);
     setMsg(null);
     try {
+      const minor = parseMajorToMinorStrict(amount, "INR");
       const res = await apiRequest<Record<string, unknown>>("/refunds", {
         method: "POST",
         idempotencyKey: newIdempotencyKey(),
-        body: { original_transaction_id: txId.trim(), amount_minor: toMinor(amount, "INR"), reason },
+        body: { original_transaction_id: txId.trim(), amount_minor: minor, reason },
       });
       setMsg(`Refund ${String(res.refund_reference)} processed (${String(res.amount_formatted)}).`);
       load();
       await refreshAll();
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Refund failed.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Refund failed.");
     }
   };
 
@@ -409,11 +410,12 @@ export const RecurringPage: React.FC = () => {
     setErr(null);
     setMsg(null);
     try {
+      const minor = parseMajorToMinorStrict(amount, "INR");
       await apiRequest("/recurring-payments", {
         method: "POST",
         body: {
           recipient_email: recipientEmail,
-          amount_minor: toMinor(amount, "INR"),
+          amount_minor: minor,
           currency: "INR",
           frequency,
           start_immediately: startNow,
@@ -423,7 +425,7 @@ export const RecurringPage: React.FC = () => {
       load();
       await refreshAll();
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Schedule creation failed.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Schedule creation failed.");
     }
   };
 

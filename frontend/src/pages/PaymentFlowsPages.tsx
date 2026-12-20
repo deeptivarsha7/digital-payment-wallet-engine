@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Copy, QrCode, RefreshCw, Send } from "lucide-react";
 import { AppLayout } from "../components/Layout";
-import { StatusBadge, toMinor } from "../components/StatusBadge";
+import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { StepUpModal } from "../components/StepUpModal";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApiError, newIdempotencyKey } from "../services/api";
@@ -38,11 +38,7 @@ export const AddMoneyPage: React.FC = () => {
     setResult(null);
     setLoading(true);
     try {
-      const minor = toMinor(amount, selectedWallet.currency);
-      if (minor <= 0) {
-        setErr("Enter a valid positive amount respecting currency precision.");
-        return;
-      }
+      const minor = parseMajorToMinorStrict(amount, selectedWallet.currency);
       const res = await apiRequest<Record<string, unknown>>("/funding", {
         method: "POST",
         idempotencyKey: idemKey,
@@ -57,7 +53,7 @@ export const AddMoneyPage: React.FC = () => {
       setResult(res);
       await refreshAll();
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Funding request failed.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Funding request failed.");
     } finally {
       setLoading(false);
     }
@@ -239,7 +235,7 @@ export const SendMoneyPage: React.FC = () => {
     setErr(null);
     setLoading(true);
     try {
-      const minor = toMinor(amount, selectedWallet.currency);
+      const minor = parseMajorToMinorStrict(amount, selectedWallet.currency);
       const res = await apiRequest<Record<string, unknown>>("/transfers", {
         method: "POST",
         idempotencyKey: idemKey,
@@ -260,7 +256,7 @@ export const SendMoneyPage: React.FC = () => {
         setStepUpReasons((e2.details?.reason_codes as string[]) || ["STEP_UP_REQUIRED"]);
         setStepUpOpen(true);
       } else {
-        setErr(e2 instanceof ApiError ? e2.message : "Transfer failed.");
+        setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Transfer failed.");
       }
     } finally {
       setLoading(false);
@@ -434,14 +430,15 @@ export const RequestMoneyPage: React.FC = () => {
     setErr(null);
     setMsg(null);
     try {
+      const minor = parseMajorToMinorStrict(amount, "INR");
       await apiRequest("/payment-requests", {
         method: "POST",
-        body: { payer_email: payerEmail, amount_minor: toMinor(amount, "INR"), currency: "INR", description },
+        body: { payer_email: payerEmail, amount_minor: minor, currency: "INR", description },
       });
       setMsg("Payment request sent.");
       load();
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Failed to send request.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Failed to send request.");
     }
   };
 
@@ -550,11 +547,7 @@ export const WithdrawPage: React.FC = () => {
     setResult(null);
     setLoading(true);
     try {
-      const minor = toMinor(amount, selectedWallet.currency);
-      if (minor <= 0) {
-        setErr("Enter a valid positive amount respecting currency precision.");
-        return;
-      }
+      const minor = parseMajorToMinorStrict(amount, selectedWallet.currency);
       const res = await apiRequest<Record<string, unknown>>("/withdrawals", {
         method: "POST",
         idempotencyKey: idemKey,
@@ -568,7 +561,7 @@ export const WithdrawPage: React.FC = () => {
       setResult(res);
       await refreshAll();
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Withdrawal failed.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Withdrawal failed.");
     } finally {
       setLoading(false);
     }
@@ -682,7 +675,11 @@ export const MerchantsPage: React.FC = () => {
     try {
       const body = linkRef.trim()
         ? { payment_link_reference: linkRef.trim() }
-        : { merchant_id: selectedMerchantId, amount_minor: toMinor(payAmount, "INR"), currency: "INR" };
+        : {
+            merchant_id: selectedMerchantId,
+            amount_minor: parseMajorToMinorStrict(payAmount, "INR"),
+            currency: "INR",
+          };
       const res = await apiRequest<Record<string, unknown>>("/merchant-payments", {
         method: "POST",
         idempotencyKey: newIdempotencyKey(),
@@ -692,7 +689,7 @@ export const MerchantsPage: React.FC = () => {
       load();
       await refreshAll();
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Merchant payment failed.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Merchant payment failed.");
     }
   };
 
@@ -715,17 +712,18 @@ export const MerchantsPage: React.FC = () => {
 
   const generateQrLink = async (merchantId: string) => {
     try {
+      const minor = parseMajorToMinorStrict(qrAmount, "INR");
       const res = await apiRequest<{ reference: string; qr_payload: string }>(
         `/merchants/${merchantId}/payment-links`,
         {
           method: "POST",
-          body: { amount_minor: toMinor(qrAmount, "INR"), currency: "INR", description: "QR Checkout" },
+          body: { amount_minor: minor, currency: "INR", description: "QR Checkout" },
         }
       );
       setCreatedQr(res);
       setLinkRef(res.reference);
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Failed to generate QR link.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Failed to generate QR link.");
     }
   };
 

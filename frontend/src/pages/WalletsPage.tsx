@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { CheckCircle2, Lock, Plus, ShieldCheck, Unlock } from "lucide-react";
 import { AppLayout } from "../components/Layout";
-import { StatusBadge } from "../components/StatusBadge";
+import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { StepUpModal } from "../components/StepUpModal";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApiError } from "../services/api";
@@ -89,20 +89,21 @@ export const WalletsPage: React.FC = () => {
     setMsg(null);
     try {
       const w = wallets.find((x) => x.id === wid);
-      const scale = ["JPY", "KRW"].includes(w?.currency || "INR") ? 1 : 100;
+      const curr = w?.currency || "INR";
+      const stepUpMinor = stepUpAbove.trim() === "0" ? 0 : parseMajorToMinorStrict(stepUpAbove, curr);
       await apiRequest(`/wallets/${wid}/limits`, {
         method: "PUT",
         body: {
-          per_transaction_limit_minor: Math.round(Number(perTx) * scale),
-          daily_limit_minor: Math.round(Number(daily) * scale),
-          monthly_limit_minor: Math.round(Number(monthly) * scale),
-          require_step_up_above_minor: Math.round(Number(stepUpAbove) * scale),
+          per_transaction_limit_minor: parseMajorToMinorStrict(perTx, curr),
+          daily_limit_minor: parseMajorToMinorStrict(daily, curr),
+          monthly_limit_minor: parseMajorToMinorStrict(monthly, curr),
+          require_step_up_above_minor: stepUpMinor,
         },
       });
       await refreshAll();
       setMsg("Spending limits updated and saved.");
     } catch (e2) {
-      setErr(e2 instanceof ApiError ? e2.message : "Limit update failed.");
+      setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Limit update failed.");
     }
   };
 

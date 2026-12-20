@@ -39,6 +39,13 @@ class LedgerAccount(Base):
             "currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')",
             name="chk_ledger_acct_currency_supported",
         ),
+        CheckConstraint(
+            "(account_type IN ('WALLET_AVAILABLE','WALLET_HELD') AND accounting_category = 'LIABILITY' AND normal_balance = 'CREDIT') "
+            "OR (account_type IN ('SYSTEM_EXTERNAL_FUNDING','SYSTEM_EXTERNAL_WITHDRAWAL','SYSTEM_SETTLEMENT_CLEARING') AND accounting_category = 'ASSET' AND normal_balance = 'DEBIT') "
+            "OR (account_type = 'SYSTEM_FEE_REVENUE' AND accounting_category = 'REVENUE' AND normal_balance = 'CREDIT') "
+            "OR (account_type = 'SYSTEM_ADJUSTMENT' AND accounting_category = 'EQUITY' AND normal_balance = 'CREDIT')",
+            name="chk_ledger_acct_category_normal_map",
+        ),
         UniqueConstraint("id", "currency", name="uq_ledger_account_id_currency"),
         UniqueConstraint("wallet_id", "account_type", name="uq_ledger_account_wallet_type"),
         Index("idx_ledger_accounts_system", "is_system", "account_type", "currency"),

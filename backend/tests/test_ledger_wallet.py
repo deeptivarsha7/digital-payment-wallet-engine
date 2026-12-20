@@ -7,8 +7,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from nexora.core.database import get_session_factory
-from nexora.core.enums import EntryType, LedgerAccountType, TransactionStatus, TransactionType
-from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
+from nexora.core.enums import EntryType, LedgerAccountType, PostingPhase, TransactionStatus, TransactionType
+from nexora.modules.ledger.models import LedgerEntry, LedgerPostingBatch, LedgerTransaction
 from nexora.modules.ledger.service import (
     ensure_system_accounts,
     get_wallet_accounts,
@@ -51,9 +51,21 @@ async def test_postgres_enforces_balanced_and_immutable_ledger(client: AsyncClie
         )
         db.add(bad_tx)
         await db.flush()
+        bad_batch = LedgerPostingBatch(
+            transaction_id=bad_tx.id,
+            posting_phase=PostingPhase.ADJUSTMENT.value,
+            batch_sequence=1,
+            principal_minor=1000,
+            fee_minor=0,
+            currency="INR",
+            operation_reference=f"OP-{uuid.uuid4().hex[:8]}",
+        )
+        db.add(bad_batch)
+        await db.flush()
         db.add(
             LedgerEntry(
                 transaction_id=bad_tx.id,
+                posting_batch_id=bad_batch.id,
                 account_id=avail.id,
                 entry_type=EntryType.CREDIT.value,
                 amount_minor=1000,
@@ -64,6 +76,7 @@ async def test_postgres_enforces_balanced_and_immutable_ledger(client: AsyncClie
         db.add(
             LedgerEntry(
                 transaction_id=bad_tx.id,
+                posting_batch_id=bad_batch.id,
                 account_id=held.id,
                 entry_type=EntryType.DEBIT.value,
                 amount_minor=500,
@@ -101,7 +114,7 @@ async def test_postgres_enforces_balanced_and_immutable_ledger(client: AsyncClie
         db.add(empty_tx)
         with pytest.raises(DBAPIError) as empty_exc:
             await db.commit()
-        assert "must have >= 2 balanced" in str(empty_exc.value).lower()
+        assert "must have >= 1 posting batch and >= 2 balanced" in str(empty_exc.value).lower()
         await db.rollback()
 
     # Cross-currency ledger entry mismatch is blocked by PostgreSQL trigger + normal_balance verification
@@ -116,9 +129,21 @@ async def test_postgres_enforces_balanced_and_immutable_ledger(client: AsyncClie
         )
         db.add(bad_curr_tx)
         await db.flush()
+        bad_curr_batch = LedgerPostingBatch(
+            transaction_id=bad_curr_tx.id,
+            posting_phase=PostingPhase.TRANSFER.value,
+            batch_sequence=1,
+            principal_minor=1000,
+            fee_minor=0,
+            currency="USD",
+            operation_reference=f"OP-{uuid.uuid4().hex[:8]}",
+        )
+        db.add(bad_curr_batch)
+        await db.flush()
         db.add(
             LedgerEntry(
                 transaction_id=bad_curr_tx.id,
+                posting_batch_id=bad_curr_batch.id,
                 account_id=avail.id,
                 entry_type=EntryType.DEBIT.value,
                 amount_minor=1000,
@@ -129,6 +154,7 @@ async def test_postgres_enforces_balanced_and_immutable_ledger(client: AsyncClie
         db.add(
             LedgerEntry(
                 transaction_id=bad_curr_tx.id,
+                posting_batch_id=bad_curr_batch.id,
                 account_id=held.id,
                 entry_type=EntryType.CREDIT.value,
                 amount_minor=1000,

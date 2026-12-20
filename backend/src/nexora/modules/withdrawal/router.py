@@ -1,4 +1,3 @@
-import asyncio
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -28,6 +27,7 @@ from nexora.modules.ledger.service import (
     get_wallet_accounts,
     post_double_entry_transaction,
 )
+from nexora.modules.provider_sim.jobs import enqueue_scheduled_job
 from nexora.modules.provider_sim.service import (
     build_signed_webhook,
     generate_provider_ref,
@@ -50,33 +50,6 @@ class WithdrawalRequest(BaseModel):
     description: str | None = Field(default=None, max_length=255)
 
 
-async def _delayed_withdrawal_webhook(
-    *,
-    provider_reference: str,
-    amount_minor: int,
-    currency: str,
-) -> None:
-    await asyncio.sleep(1.5)
-    raw_body, headers = build_signed_webhook(
-        provider_event_id=f"evt-{secrets.token_hex(8)}",
-        provider_reference=provider_reference,
-        event_type="WITHDRAWAL_SUCCEEDED",
-        operation_type="WITHDRAWAL",
-        amount_minor=amount_minor,
-        currency=currency,
-        status="SUCCEEDED",
-    )
-    factory = get_session_factory()
-    async with factory() as session:
-        await process_verified_provider_webhook(
-            session,
-            raw_body=raw_body,
-            timestamp_header=headers["X-Nexora-Timestamp"],
-            signature_header=headers["X-Nexora-Signature"],
-        )
-        await session.commit()
-
-
 @router.post("", status_code=201)
 async def initiate_withdrawal(
     body: WithdrawalRequest,
@@ -87,7 +60,7 @@ async def initiate_withdrawal(
     validate_positive_minor(body.amount_minor)
     factory = get_session_factory()
 
-    async def _run() -> tuple[int, dict, bool]:
+    async def _run() -> tuple[int, dict]:
         async with factory() as session:
             try:
                 idem = await acquire_idempotency(
@@ -102,7 +75,6 @@ async def initiate_withdrawal(
                     return (
                         idem.replay_status_code or 200,
                         {**idem.replay_body, "idempotent_replay": True},
-                        False,
                     )
 
                 if body.wallet_id:
@@ -260,19 +232,26 @@ async def initiate_withdrawal(
                     status_code=201,
                     response_body=resp,
                 )
+                if body.sim_mode == ProviderSimMode.DELAYED:
+                    enqueue_scheduled_job(
+                        session,
+                        job_type="DELAYED_WITHDRAWAL_WEBHOOK",
+                        aggregate_id=provider_ref,
+                        payload={
+                            "provider_reference": provider_ref,
+                            "amount_minor": body.amount_minor,
+                            "currency": spec.code,
+                            "status": "SUCCEEDED",
+                            "event_type": "WITHDRAWAL_SUCCEEDED",
+                            "operation_type": "WITHDRAWAL",
+                        },
+                        delay_seconds=1.5,
+                    )
                 await session.commit()
-                return 201, resp, body.sim_mode == ProviderSimMode.DELAYED
+                return 201, resp
             except Exception:
                 await session.rollback()
                 raise
 
-    status_code, payload, schedule_delayed = await run_with_deadlock_retry(_run)
-    if schedule_delayed:
-        asyncio.create_task(
-            _delayed_withdrawal_webhook(
-                provider_reference=payload["provider_reference"],
-                amount_minor=payload["amount_minor"],
-                currency=payload["currency"],
-            )
-        )
+    status_code, payload = await run_with_deadlock_retry(_run)
     return JSONResponse(status_code=status_code, content=payload)

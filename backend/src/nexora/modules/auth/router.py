@@ -3,7 +3,6 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +18,7 @@ from nexora.core.exceptions import (
 from nexora.core.rate_limit import rate_limiter
 from nexora.core.security import (
     create_access_token,
-    decrypt_mfa_secret,
+    decrypt_mfa_secret_with_rotation,
     encrypt_mfa_secret,
     generate_mfa_secret,
     generate_numeric_otp,
@@ -34,32 +33,22 @@ from nexora.core.security import (
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.models import UserCredential, UserSession
+from nexora.modules.auth.schemas import (
+    ChangePasswordRequest,
+    LoginRequest,
+    MfaVerifyRequest,
+    PasswordResetConfirmRequest,
+    PasswordResetRequest,
+    RefreshRequest,
+    RegisterRequest,
+    StepUpRequest,
+    VerifyOtpRequest,
+)
 from nexora.modules.notification.models import Notification
 from nexora.modules.user.models import User
 from nexora.modules.wallet.service import create_wallet_for_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication & Security"])
-
-
-class RegisterRequest(BaseModel):
-    email: EmailStr
-    phone: str = Field(min_length=8, max_length=24)
-    full_name: str = Field(min_length=2, max_length=150)
-    password: str = Field(min_length=8, max_length=128)
-    device_name: str = Field(default="Web Browser", max_length=120)
-    currency: str = Field(default="INR", min_length=3, max_length=3)
-
-
-class LoginRequest(BaseModel):
-    email: EmailStr
-    password: str = Field(min_length=1, max_length=128)
-    totp_code: str | None = Field(default=None, min_length=6, max_length=8)
-    device_name: str = Field(default="Web Browser", max_length=120)
-
-
-class RefreshRequest(BaseModel):
-    refresh_token: str | None = Field(default=None, min_length=10, max_length=256)
-
 
 REFRESH_COOKIE_NAME = "nexora_refresh"
 CSRF_COOKIE_NAME = "nexora_csrf"
@@ -117,35 +106,6 @@ def _verify_csrf_double_submit(request: Request) -> None:
     csrf_header = request.headers.get("X-CSRF-Token")
     if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header.strip()):
         raise AuthorizationError("CSRF_TOKEN_INVALID", "Missing or invalid CSRF protection token.")
-
-
-class VerifyOtpRequest(BaseModel):
-    channel: str = Field(pattern="^(email|phone)$")
-    otp: str = Field(min_length=4, max_length=12)
-
-
-class PasswordResetRequest(BaseModel):
-    email: EmailStr
-
-
-class PasswordResetConfirmRequest(BaseModel):
-    email: EmailStr
-    reset_token: str = Field(min_length=8, max_length=128)
-    new_password: str = Field(min_length=8, max_length=128)
-
-
-class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(min_length=1, max_length=128)
-    new_password: str = Field(min_length=8, max_length=128)
-
-
-class MfaVerifyRequest(BaseModel):
-    code: str = Field(min_length=6, max_length=8)
-
-
-class StepUpRequest(BaseModel):
-    password: str | None = None
-    totp_code: str | None = None
 
 
 def _user_summary(user: User, mfa_enabled: bool = False) -> dict:
@@ -286,7 +246,7 @@ async def login(
     settings = get_settings()
     ip_addr = request.client.host if request.client else "unknown"
     await rate_limiter.check_and_increment(
-        f"auth:login:{ip_addr}", limit=settings.auth_rate_limit_per_minute
+        f"auth:login:{ip_addr}", limit=settings.auth_rate_limit_per_minute, fail_closed=True
     )
 
     email_norm = body.email.strip().lower()
@@ -345,8 +305,13 @@ async def login(
                 "Two-factor authentication code is required.",
                 details={"mfa_required": True},
             )
-        if not cred.mfa_secret or not verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.totp_code):
+        if not cred.mfa_secret:
             raise AuthenticationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
+        mfa_plain, rotated_cipher = decrypt_mfa_secret_with_rotation(cred.mfa_secret)
+        if not verify_totp_code(mfa_plain, body.totp_code):
+            raise AuthenticationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
+        if rotated_cipher is not None:
+            cred.mfa_secret = rotated_cipher
 
     user.failed_login_attempts = 0
     user.locked_until = None
@@ -518,6 +483,9 @@ async def issue_websocket_ticket(
 ):
     """Issue a short-lived, single-use WebSocket ticket so JWTs never appear in URL query strings."""
     settings = get_settings()
+    await rate_limiter.check_and_increment(
+        f"auth:ws-ticket:{auth.user.id}", limit=20, window_seconds=60, fail_closed=True
+    )
     ticket = await rate_limiter.issue_ws_ticket(
         user_id=str(auth.user.id),
         session_id=str(auth.session.id),
@@ -533,7 +501,7 @@ async def verify_otp(
     db: AsyncSession = Depends(get_db),
 ):
     await rate_limiter.check_and_increment(
-        f"auth:otp-verify:{auth.user.id}", limit=6, window_seconds=300
+        f"auth:otp-verify:{auth.user.id}", limit=6, window_seconds=300, fail_closed=True
     )
     cred = await db.get(UserCredential, auth.user.id)
     user = await db.get(User, auth.user.id)
@@ -569,7 +537,7 @@ async def resend_otp(
     db: AsyncSession = Depends(get_db),
 ):
     await rate_limiter.check_and_increment(
-        f"auth:otp-resend:{auth.user.id}", limit=5, window_seconds=300
+        f"auth:otp-resend:{auth.user.id}", limit=5, window_seconds=300, fail_closed=True
     )
     if channel not in ("email", "phone"):
         raise ValidationError("INVALID_CHANNEL", "Channel must be 'email' or 'phone'.")
@@ -598,14 +566,18 @@ async def request_password_reset(
     db: AsyncSession = Depends(get_db),
 ):
     ip_addr = request.client.host if request.client else "unknown"
-    await rate_limiter.check_and_increment(f"auth:pwreset-req:{ip_addr}", limit=5, window_seconds=300)
+    await rate_limiter.check_and_increment(
+        f"auth:pwreset-req:{ip_addr}", limit=5, window_seconds=300, fail_closed=True
+    )
     settings = get_settings()
     res = await db.execute(select(User).where(User.email == body.email.strip().lower()))
     user = res.scalar_one_or_none()
     if user is None:
         return {"status": "if_account_exists_reset_sent"}
 
-    await rate_limiter.check_and_increment(f"auth:pwreset-user:{user.id}", limit=5, window_seconds=300)
+    await rate_limiter.check_and_increment(
+        f"auth:pwreset-user:{user.id}", limit=5, window_seconds=300, fail_closed=True
+    )
     cred = await db.get(UserCredential, user.id)
     assert cred is not None
     raw_token = generate_opaque_token(24)
@@ -626,7 +598,9 @@ async def confirm_password_reset(
     db: AsyncSession = Depends(get_db),
 ):
     ip_addr = request.client.host if request.client else "unknown"
-    await rate_limiter.check_and_increment(f"auth:pwreset-confirm:{ip_addr}", limit=5, window_seconds=300)
+    await rate_limiter.check_and_increment(
+        f"auth:pwreset-confirm:{ip_addr}", limit=5, window_seconds=300, fail_closed=True
+    )
     res = await db.execute(select(User).where(User.email == body.email.strip().lower()))
     user = res.scalar_one_or_none()
     if user is None:
@@ -716,12 +690,17 @@ async def enable_mfa(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    await rate_limiter.check_and_increment(f"auth:mfa:{auth.user.id}", limit=8, window_seconds=300)
+    await rate_limiter.check_and_increment(
+        f"auth:mfa:{auth.user.id}", limit=8, window_seconds=300, fail_closed=True
+    )
     cred = await db.get(UserCredential, auth.user.id)
     if cred is None or not cred.mfa_secret:
         raise ValidationError("MFA_NOT_INITIALIZED", "Run /auth/mfa/setup first.")
-    if not verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.code):
+    mfa_plain, rotated_cipher = decrypt_mfa_secret_with_rotation(cred.mfa_secret)
+    if not verify_totp_code(mfa_plain, body.code):
         raise ValidationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
+    if rotated_cipher is not None:
+        cred.mfa_secret = rotated_cipher
     cred.mfa_enabled = True
     await record_audit_log(
         db,
@@ -741,11 +720,14 @@ async def disable_mfa(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    await rate_limiter.check_and_increment(f"auth:mfa:{auth.user.id}", limit=8, window_seconds=300)
+    await rate_limiter.check_and_increment(
+        f"auth:mfa:{auth.user.id}", limit=8, window_seconds=300, fail_closed=True
+    )
     cred = await db.get(UserCredential, auth.user.id)
     if cred is None or not cred.mfa_enabled or not cred.mfa_secret:
         raise ValidationError("MFA_NOT_ENABLED", "MFA is not currently enabled.")
-    if not verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.code):
+    mfa_plain, _ = decrypt_mfa_secret_with_rotation(cred.mfa_secret)
+    if not verify_totp_code(mfa_plain, body.code):
         raise ValidationError("INVALID_MFA_CODE", "Invalid TOTP verification code.")
     cred.mfa_enabled = False
     cred.mfa_secret = None
@@ -768,14 +750,20 @@ async def issue_step_up_token(
     db: AsyncSession = Depends(get_db),
 ):
     """Enforce TOTP when MFA is enabled (no password bypass) or password otherwise for step-up auth."""
-    await rate_limiter.check_and_increment(f"auth:stepup:{auth.user.id}", limit=10, window_seconds=300)
+    await rate_limiter.check_and_increment(
+        f"auth:stepup:{auth.user.id}", limit=10, window_seconds=300, fail_closed=True
+    )
     settings = get_settings()
     cred = await db.get(UserCredential, auth.user.id)
     assert cred is not None
     verified = False
     if cred.mfa_enabled:
         if body.totp_code and cred.mfa_secret:
-            verified = verify_totp_code(decrypt_mfa_secret(cred.mfa_secret), body.totp_code)
+            mfa_plain, rotated_cipher = decrypt_mfa_secret_with_rotation(cred.mfa_secret)
+            verified = verify_totp_code(mfa_plain, body.totp_code)
+            if verified and rotated_cipher is not None:
+                cred.mfa_secret = rotated_cipher
+                await db.commit()
         if not verified:
             raise AuthenticationError(
                 "MFA_REQUIRED_FOR_STEP_UP",

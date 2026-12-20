@@ -1,6 +1,6 @@
 # NexaPay (Nexora Engine) — Database Schema & Accounting Model
 
-All schema migrations live in `backend/alembic/versions/` (`0001_initial_nexora_schema.py`, `0002_hardening_invariants.py`, `0003_audit_remediation.py`, `0004_security_invariants.py`) and PostgreSQL invariant triggers live in `backend/src/nexora/core/db_triggers.py`. See [Financial Accounting Invariants](file:///d:/DEEPTI/Projects/payment_system/docs/FINANCIAL_INVARIANTS.md).
+All schema migrations live in `backend/alembic/versions/` (`0001_initial_nexora_schema.py` through `0005_posting_batches_roles.py`) using explicit self-contained DDL and PostgreSQL invariant triggers (`backend/src/nexora/core/db_triggers.py`). See [Financial Accounting Invariants](file:///d:/DEEPTI/Projects/payment_system/docs/FINANCIAL_INVARIANTS.md).
 
 ---
 
@@ -109,12 +109,12 @@ erDiagram
 
 ---
 
-## 3. Core Tables Summary (27 Relational Tables)
+## 3. Core Tables Summary (32 Relational Tables)
 
 | Domain | Tables | Key Integrity Guarantees |
 | --- | --- | --- |
-| **Identity & Security** | `users`, `user_credentials`, `user_sessions` | Unique email/phone, Argon2id hashes, rotating `refresh_token_hash` with `token_family_id` reuse family revocation |
-| **Wallets & Limits** | `wallets`, `transaction_holds`, `transaction_limits`, `spending_budgets` | `UNIQUE(user_id, currency, label)`, status `CHECK`, `0 < per_tx <= daily <= monthly` |
-| **Double-Entry Core** | `ledger_accounts`, `wallet_balances`, `ledger_transactions`, `ledger_entries`, `transaction_state_history` | Non-negative user `wallet_balances`, `normal_balance` `CHECK`, `amount_minor` (`1..10^14`), supported-currency `CHECK`, deferred balanced-tx & posted-entries triggers, `BEFORE UPDATE/DELETE/TRUNCATE` immutability triggers |
-| **Payments & Commerce** | `idempotency_records`, `payment_methods`, `payment_requests`, `merchants`, `merchant_payment_links`, `merchant_settlements`, `refunds`, `disputes`, `recurring_payments` | `UNIQUE(user_id, operation, idempotency_key)` with `ON CONFLICT DO NOTHING`, `90`-day `FINANCIAL` retention, partial index on active/pending/unknown transactions |
-| **Provider, Outbox & Governance** | `provider_transactions`, `webhook_events`, `outbox_events`, `processed_events`, `notifications`, `risk_assessments`, `reconciliation_runs`, `reconciliation_discrepancies`, `audit_logs` | Unique `provider_event_id`, webhook operation/amount/currency verification & `delivery_attempts`, lease-locked `outbox_events` (`locked_by`, `lease_expires_at`, `event_version`), `UNIQUE(event_id, consumer_group)`, append-only `audit_logs` trigger |
+| **Identity & Security** | `users`, `user_credentials`, `user_sessions` | Unique email/phone, Argon2id hashes, Fernet-encrypted `mfa_secret` (`VARCHAR(256)`), rotating `refresh_token_hash` with `token_family_id` reuse family revocation |
+| **Wallets & Limits** | `wallets`, `transaction_holds`, `transaction_limits`, `spending_budgets` | `UNIQUE(user_id, currency, label)`, status `CHECK`, `0 < per_tx <= daily <= monthly`, partial unique `uq_active_hold_per_tx` |
+| **Double-Entry Core** | `ledger_accounts`, `wallet_balances`, `ledger_transactions`, `ledger_posting_batches`, `ledger_entries`, `transaction_state_history` | Account-type/category/normal-balance map `CHECK`, composite `fk_wb_account_currency`, non-negative user `wallet_balances`, immutable posted transaction financial headers & DB FSM trigger, `ledger_posting_batches` phase partial unique indexes preventing withdrawal overposting, deferred batch balanced-sum trigger, `BEFORE UPDATE/DELETE/TRUNCATE` immutability triggers |
+| **Payments & Commerce** | `idempotency_records`, `payment_methods`, `payment_requests`, `merchants`, `merchant_payment_links`, `merchant_settlements`, `refunds`, `disputes`, `recurring_payments` | `UNIQUE(user_id, operation, idempotency_key)` with `ON CONFLICT DO NOTHING`, `90`-day `FINANCIAL` retention, partial unique `uq_open_dispute_per_tx` |
+| **Provider, Outbox & Governance** | `provider_transactions`, `webhook_events`, `scheduled_jobs`, `outbox_events`, `processed_events`, `notifications`, `risk_assessments`, `reconciliation_runs`, `reconciliation_discrepancies`, `audit_logs` | Unique `provider_event_id`, strict schema + amount/currency/op checks, durable PostgreSQL `scheduled_jobs`, lease-locked `outbox_events`, `UNIQUE(event_id, consumer_group)`, `uq_open_recon_discrepancy`, append-only `audit_logs` trigger |

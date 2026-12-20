@@ -11,7 +11,7 @@ import {
   Wallet as WalletIcon,
 } from "lucide-react";
 import { AppLayout } from "../components/Layout";
-import { StatusBadge, toMinor } from "../components/StatusBadge";
+import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest } from "../services/api";
 import type { TransactionItem } from "../types";
@@ -38,6 +38,7 @@ export const DashboardPage: React.FC = () => {
   const [spending, setSpending] = useState<SpendingData | null>(null);
   const [budgetCat, setBudgetCat] = useState("TRANSFERS");
   const [budgetLimit, setBudgetLimit] = useState("15000");
+  const [budgetErr, setBudgetErr] = useState<string | null>(null);
 
   const activeWallet = wallets.find((w) => w.id === selectedWalletId) || wallets.find((w) => w.is_default) || wallets[0];
 
@@ -219,18 +220,25 @@ export const DashboardPage: React.FC = () => {
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!activeWallet) return;
-                await apiRequest("/analytics/budgets", {
-                  method: "PUT",
-                  body: {
-                    category: budgetCat,
-                    currency: activeWallet.currency,
-                    monthly_limit_minor: toMinor(budgetLimit, activeWallet.currency),
-                  },
-                });
-                loadSpending();
+                setBudgetErr(null);
+                try {
+                  const limitMinor = parseMajorToMinorStrict(budgetLimit, activeWallet.currency);
+                  await apiRequest("/analytics/budgets", {
+                    method: "PUT",
+                    body: {
+                      category: budgetCat,
+                      currency: activeWallet.currency,
+                      monthly_limit_minor: limitMinor,
+                    },
+                  });
+                  loadSpending();
+                } catch (err) {
+                  setBudgetErr(err instanceof Error ? err.message : "Invalid budget limit.");
+                }
               }}
               style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
             >
+              {budgetErr && <div style={{ width: "100%", color: "#f87171", fontSize: 12 }}>{budgetErr}</div>}
               <select className="select" style={{ flex: "1 1 160px", padding: "7px 10px", fontSize: 12.5 }} value={budgetCat} onChange={(e) => setBudgetCat(e.target.value)}>
                 <option value="TRANSFERS">Transfers</option>
                 <option value="MERCHANT_RETAIL">Merchant & Retail</option>

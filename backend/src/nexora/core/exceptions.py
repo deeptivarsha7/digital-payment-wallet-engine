@@ -117,3 +117,18 @@ class StateTransitionError(NexoraError):
             status_code=409,
             details={"current_status": current_status, "target_status": target_status},
         )
+
+
+class ServiceUnavailableError(NexoraError):
+    def __init__(
+        self,
+        code: str = "SERVICE_UNAVAILABLE",
+        message: str = "Required security dependency temporarily unavailable.",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            code=code,
+            message=message,
+            status_code=503,
+            details=details,
+        )

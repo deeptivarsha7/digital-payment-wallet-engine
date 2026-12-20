@@ -10,6 +10,7 @@ from sqlalchemy import (
     Index,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -66,6 +67,12 @@ class TransactionHold(Base):
             name="chk_hold_status",
         ),
         Index("idx_holds_wallet_status", "wallet_id", "status"),
+        Index(
+            "uq_active_hold_per_tx",
+            "transaction_id",
+            unique=True,
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

@@ -1,4 +1,3 @@
-import asyncio
 import secrets
 import uuid
 
@@ -8,7 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexora.core.database import get_db, get_session_factory
+from nexora.core.database import get_db
 from nexora.core.enums import (
     PaymentMethodType,
     ProviderSimMode,
@@ -23,6 +22,7 @@ from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.funding.models import PaymentMethod
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
 from nexora.modules.ledger.service import create_pending_transaction
+from nexora.modules.provider_sim.jobs import enqueue_scheduled_job
 from nexora.modules.provider_sim.service import (
     build_signed_webhook,
     generate_provider_ref,
@@ -48,37 +48,6 @@ class FundingRequest(BaseModel):
     method_type: PaymentMethodType = PaymentMethodType.BANK_ACCOUNT
     sim_mode: ProviderSimMode = ProviderSimMode.SUCCESS
     description: str | None = Field(default=None, max_length=255)
-
-
-async def _delayed_webhook_delivery(
-    *,
-    delay_seconds: float,
-    provider_reference: str,
-    amount_minor: int,
-    currency: str,
-    status: str,
-    event_type: str,
-    operation_type: str,
-) -> None:
-    await asyncio.sleep(delay_seconds)
-    raw_body, headers = build_signed_webhook(
-        provider_event_id=f"evt-{secrets.token_hex(8)}",
-        provider_reference=provider_reference,
-        event_type=event_type,
-        operation_type=operation_type,
-        amount_minor=amount_minor,
-        currency=currency,
-        status=status,
-    )
-    factory = get_session_factory()
-    async with factory() as session:
-        await process_verified_provider_webhook(
-            session,
-            raw_body=raw_body,
-            timestamp_header=headers["X-Nexora-Timestamp"],
-            signature_header=headers["X-Nexora-Signature"],
-        )
-        await session.commit()
 
 
 @router.get("/payment-methods")
@@ -253,19 +222,21 @@ async def initiate_funding(
         status_code=201,
         response_body=resp,
     )
-    await db.commit()
-
     if body.sim_mode == ProviderSimMode.DELAYED:
-        asyncio.create_task(
-            _delayed_webhook_delivery(
-                delay_seconds=1.5,
-                provider_reference=provider_ref,
-                amount_minor=body.amount_minor,
-                currency=spec.code,
-                status="SUCCEEDED",
-                event_type="FUNDING_SUCCEEDED",
-                operation_type="FUNDING",
-            )
+        enqueue_scheduled_job(
+            db,
+            job_type="DELAYED_FUNDING_WEBHOOK",
+            aggregate_id=provider_ref,
+            payload={
+                "provider_reference": provider_ref,
+                "amount_minor": body.amount_minor,
+                "currency": spec.code,
+                "status": "SUCCEEDED",
+                "event_type": "FUNDING_SUCCEEDED",
+                "operation_type": "FUNDING",
+            },
+            delay_seconds=1.5,
         )
 
+    await db.commit()
     return JSONResponse(status_code=201, content=resp)

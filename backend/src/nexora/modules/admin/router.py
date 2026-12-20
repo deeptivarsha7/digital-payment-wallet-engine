@@ -3,7 +3,6 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,10 +16,20 @@ from nexora.core.enums import (
     OutboxStatus,
     TransactionStatus,
     UserRole,
-    WalletStatus,
 )
 from nexora.core.exceptions import ConflictError, InsufficientFundsError, NotFoundError, ValidationError
 from nexora.core.money import format_minor
+from nexora.modules.admin.schemas import (
+    AdminUpdateLimitsBody,
+    ResolveDiscrepancyBody,
+    ResolveDisputeBody,
+    ReverseTransactionBody,
+    ReviewRiskBody,
+    ToggleKafkaOutageBody,
+    UpdateMerchantStatusBody,
+    UpdateUserRoleBody,
+    UpdateWalletStatusBody,
+)
 from nexora.modules.audit.models import AuditLog
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.auth.dependencies import AuthContext, require_roles
@@ -42,47 +51,6 @@ from nexora.modules.wallet.models import Wallet
 from nexora.modules.wallet.service import serialize_wallet, update_wallet_limits, update_wallet_status
 
 router = APIRouter(prefix="/admin", tags=["Admin Operations"])
-
-
-class UpdateWalletStatusBody(BaseModel):
-    status: WalletStatus
-    reason: str = Field(min_length=3, max_length=255)
-
-
-class AdminUpdateLimitsBody(BaseModel):
-    per_transaction_limit_minor: int = Field(gt=0)
-    daily_limit_minor: int = Field(gt=0)
-    monthly_limit_minor: int = Field(gt=0)
-    require_step_up_above_minor: int = Field(ge=0)
-
-
-class UpdateUserRoleBody(BaseModel):
-    role: UserRole
-    reason: str = Field(min_length=3, max_length=255)
-
-
-class ResolveDisputeBody(BaseModel):
-    resolution: str = Field(pattern="^(UNDER_REVIEW|RESOLVED_REFUNDED|RESOLVED_REJECTED|CLOSED)$")
-    resolution_note: str = Field(min_length=3, max_length=500)
-    refund_amount_minor: int | None = Field(default=None, gt=0)
-
-
-class ResolveDiscrepancyBody(BaseModel):
-    action: str = Field(pattern="^(RECOVER|IGNORE|ESCALATE)$")
-    note: str = Field(min_length=3, max_length=500)
-
-
-class ToggleKafkaOutageBody(BaseModel):
-    simulate_outage: bool
-
-
-class UpdateMerchantStatusBody(BaseModel):
-    status: str = Field(pattern="^(ACTIVE|SUSPENDED)$")
-    reason: str = Field(min_length=3, max_length=255)
-
-
-class ReverseTransactionBody(BaseModel):
-    reason: str = Field(min_length=3, max_length=255)
 
 
 @router.get("/overview")
@@ -485,10 +453,6 @@ async def admin_list_risk_assessments(
     }
 
 
-class ReviewRiskBody(BaseModel):
-    review_note: str = Field(min_length=3, max_length=255)
-
-
 @router.post("/risk-assessments/{assessment_id}/review")
 async def admin_review_risk_assessment(
     assessment_id: uuid.UUID,
@@ -779,6 +743,37 @@ async def admin_list_outbox(
             }
             for e in res.scalars().all()
         ],
+    }
+
+
+@router.get("/outbox/poison")
+async def admin_list_poison_outbox(
+    limit: int = Query(default=100, ge=1, le=300),
+    auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(
+        select(OutboxEvent)
+        .where(OutboxEvent.status == OutboxStatus.POISON.value)
+        .order_by(OutboxEvent.created_at.desc())
+        .limit(limit)
+    )
+    return {
+        "items": [
+            {
+                "id": str(ev.id),
+                "aggregate_type": ev.aggregate_type,
+                "aggregate_id": ev.aggregate_id,
+                "event_type": ev.event_type,
+                "event_version": ev.event_version,
+                "topic": ev.topic,
+                "retry_count": ev.retry_count,
+                "last_error": ev.last_error,
+                "payload": ev.payload,
+                "created_at": ev.created_at.isoformat(),
+            }
+            for ev in res.scalars().all()
+        ]
     }
 
 

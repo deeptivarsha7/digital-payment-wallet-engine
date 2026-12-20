@@ -32,6 +32,7 @@ from nexora.modules.notification.router import (
 )
 from nexora.modules.outbox.worker import flush_outbox_batch, outbox_dispatcher, run_kafka_consumer_loop
 from nexora.modules.payment_request.router import router as payment_request_router
+from nexora.modules.provider_sim.jobs import process_due_scheduled_jobs
 from nexora.modules.provider_sim.router import router as provider_sim_router
 from nexora.modules.recurring.router import process_due_recurring_payments
 from nexora.modules.recurring.router import router as recurring_router
@@ -65,6 +66,16 @@ async def _recurring_loop() -> None:
         await asyncio.sleep(settings.recurring_poll_interval_seconds)
 
 
+async def _scheduled_jobs_loop() -> None:
+    settings = get_settings()
+    while True:
+        try:
+            await process_due_scheduled_jobs(limit=25)
+        except Exception as exc:
+            logger.warning("Scheduled jobs iteration failed: %s", exc)
+        await asyncio.sleep(settings.scheduled_jobs_poll_interval_seconds)
+
+
 async def _idempotency_purge_loop() -> None:
     factory = get_session_factory()
     while True:
@@ -86,12 +97,14 @@ async def lifespan(app: FastAPI):
     await outbox_dispatcher.start()
 
     tasks: list[asyncio.Task] = []
+    if settings.redis_enabled and settings.app_env.lower() != "test":
+        tasks.append(asyncio.create_task(ws_hub.run_redis_pubsub_listener()))
+
     if settings.enable_background_workers:
         tasks.append(asyncio.create_task(_outbox_loop()))
+        tasks.append(asyncio.create_task(_scheduled_jobs_loop()))
         tasks.append(asyncio.create_task(_recurring_loop()))
         tasks.append(asyncio.create_task(_idempotency_purge_loop()))
-        if settings.redis_enabled:
-            tasks.append(asyncio.create_task(ws_hub.run_redis_pubsub_listener()))
         if settings.kafka_enabled:
             tasks.append(asyncio.create_task(run_kafka_consumer_loop()))
 

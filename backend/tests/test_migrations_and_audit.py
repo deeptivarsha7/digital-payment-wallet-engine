@@ -17,13 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from nexora.core.config import get_settings
 from nexora.core.database import get_session_factory
-from nexora.core.enums import EntryType, TransactionStatus, TransactionType
+from nexora.core.enums import EntryType, PostingPhase, TransactionStatus, TransactionType
 from nexora.core.exceptions import LedgerInvariantError, ValidationError
 from nexora.core.money import parse_major_to_minor
 from nexora.core.security import decrypt_mfa_secret
 from nexora.modules.account.models import LedgerAccount, WalletBalance
 from nexora.modules.auth.models import UserCredential, UserSession
-from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
+from nexora.modules.ledger.models import LedgerEntry, LedgerPostingBatch, LedgerTransaction
 from nexora.modules.ledger.service import (
     LedgerLeg,
     ensure_system_accounts,
@@ -77,28 +77,42 @@ async def test_alembic_clean_database_upgrade_downgrade_and_runtime_schema(prepa
                         await s.execute(
                             text(
                                 "SELECT conname FROM pg_constraint WHERE conname IN "
-                                "('fk_wb_account_currency','uq_ledger_account_id_currency')"
+                                "('fk_wb_account_currency','uq_ledger_account_id_currency',"
+                                "'chk_ledger_acct_category_normal_map','fk_ledger_entries_posting_batch')"
                             )
                         )
                     )
                     .scalars()
                     .all()
                 )
-                assert {"fk_wb_account_currency", "uq_ledger_account_id_currency"}.issubset(connames)
+                assert {
+                    "fk_wb_account_currency",
+                    "uq_ledger_account_id_currency",
+                    "chk_ledger_acct_category_normal_map",
+                    "fk_ledger_entries_posting_batch",
+                }.issubset(connames)
 
                 idxnames = set(
                     (
                         await s.execute(
                             text(
                                 "SELECT indexname FROM pg_indexes WHERE indexname IN "
-                                "('uq_open_dispute_per_tx','uq_open_recon_discrepancy')"
+                                "('uq_open_dispute_per_tx','uq_open_recon_discrepancy',"
+                                "'uq_active_hold_per_tx','uq_posting_batch_withdrawal_terminal',"
+                                "'uq_posting_batch_single_phase')"
                             )
                         )
                     )
                     .scalars()
                     .all()
                 )
-                assert {"uq_open_dispute_per_tx", "uq_open_recon_discrepancy"}.issubset(idxnames)
+                assert {
+                    "uq_open_dispute_per_tx",
+                    "uq_open_recon_discrepancy",
+                    "uq_active_hold_per_tx",
+                    "uq_posting_batch_withdrawal_terminal",
+                    "uq_posting_batch_single_phase",
+                }.issubset(idxnames)
         finally:
             await iso_engine.dispose()
     finally:
@@ -167,9 +181,21 @@ async def test_posting_template_and_db_trigger_reject_header_leg_mismatch(client
         )
         db.add(tx)
         await db.flush()
+        batch = LedgerPostingBatch(
+            transaction_id=tx.id,
+            posting_phase=PostingPhase.CREDIT.value,
+            batch_sequence=1,
+            principal_minor=100_00,
+            fee_minor=0,
+            currency="INR",
+            operation_reference=f"RAWOP-{uuid.uuid4().hex[:8]}",
+        )
+        db.add(batch)
+        await db.flush()
         db.add(
             LedgerEntry(
                 transaction_id=tx.id,
+                posting_batch_id=batch.id,
                 account_id=ext_fund.id,
                 entry_type=EntryType.DEBIT.value,
                 amount_minor=50_00,
@@ -180,6 +206,7 @@ async def test_posting_template_and_db_trigger_reject_header_leg_mismatch(client
         db.add(
             LedgerEntry(
                 transaction_id=tx.id,
+                posting_batch_id=batch.id,
                 account_id=acct_avail.id,
                 entry_type=EntryType.CREDIT.value,
                 amount_minor=50_00,
@@ -187,7 +214,7 @@ async def test_posting_template_and_db_trigger_reject_header_leg_mismatch(client
                 balance_after_minor=150_00,
             )
         )
-        with pytest.raises(DBAPIError, match="does not reconcile with header amount|must strictly equal header amount"):
+        with pytest.raises(DBAPIError, match="must strictly equal batch total"):
             await db.commit()
         await db.rollback()
 

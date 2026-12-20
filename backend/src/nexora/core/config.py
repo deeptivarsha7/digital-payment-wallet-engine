@@ -69,15 +69,18 @@ class Settings(BaseSettings):
     )
     rate_limit_per_minute: int = 240
     auth_rate_limit_per_minute: int = 40
+    rate_limit_fail_closed_auth: bool = True
     max_request_body_bytes: int = 2 * 1024 * 1024  # 2 MiB
     ws_ticket_ttl_seconds: int = 30
     ws_max_connections_per_user: int = 5
 
-    # Workers
+    # Workers & Reconciliation
     outbox_poll_interval_seconds: float = 0.75
     outbox_max_retries: int = 5
     outbox_lease_seconds: int = 30
     recurring_poll_interval_seconds: float = 15.0
+    scheduled_jobs_poll_interval_seconds: float = 1.0
+    reconciliation_window_hours: int | None = 24
     enable_background_workers: bool = True
 
     @model_validator(mode="after")
@@ -93,11 +96,20 @@ class Settings(BaseSettings):
                 raise ValueError("enable_dev_otp_echo must be False when app_env is 'production'.")
             if len(self.provider_webhook_secret) < 32:
                 raise ValueError("provider_webhook_secret must be at least 32 characters in production.")
+            if not self.mfa_encryption_key or len(self.mfa_encryption_key) < 32:
+                raise ValueError(
+                    "mfa_encryption_key must be independently configured (>= 32 characters) in production."
+                )
             if self.jwt_secret_key == self.provider_webhook_secret:
                 raise ValueError("jwt_secret_key and provider_webhook_secret must be distinct in production.")
+            if self.mfa_encryption_key in (self.jwt_secret_key, self.provider_webhook_secret):
+                raise ValueError(
+                    "mfa_encryption_key must be distinct from jwt_secret_key and provider_webhook_secret."
+                )
             for label, secret in (
                 ("jwt_secret_key", self.jwt_secret_key),
                 ("provider_webhook_secret", self.provider_webhook_secret),
+                ("mfa_encryption_key", self.mfa_encryption_key),
             ):
                 low = secret.lower()
                 if any(marker in low for marker in _PLACEHOLDER_SECRET_MARKERS):

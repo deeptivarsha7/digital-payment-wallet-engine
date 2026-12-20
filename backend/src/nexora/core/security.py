@@ -9,7 +9,7 @@ import jwt
 import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from nexora.core.config import get_settings
 from nexora.core.exceptions import AuthenticationError
@@ -56,19 +56,41 @@ def encrypt_mfa_secret(plaintext_secret: str) -> str:
     return f"{_MFA_ENC_PREFIX}{token}"
 
 
+def decrypt_mfa_secret_with_rotation(stored_secret: str) -> tuple[str, str | None]:
+    """
+    Decrypt stored MFA secret supporting primary key and previous rotation key.
+    Returns `(plaintext_secret, reencrypted_ciphertext_or_None)`. When a secret was
+    encrypted under `mfa_previous_encryption_key` (or unencrypted legacy Base32), the caller
+    should persist the fresh `reencrypted_ciphertext` without logging the plaintext.
+    """
+    settings = get_settings()
+    primary_key = settings.mfa_encryption_key or settings.jwt_secret_key
+    primary_fernet = _derive_fernet(primary_key)
+    if not stored_secret.startswith(_MFA_ENC_PREFIX):
+        return stored_secret, encrypt_mfa_secret(stored_secret)
+
+    token_bytes = stored_secret[len(_MFA_ENC_PREFIX) :].encode("utf-8")
+    try:
+        plain = primary_fernet.decrypt(token_bytes).decode("utf-8")
+        return plain, None
+    except InvalidToken as primary_exc:
+        if settings.mfa_previous_encryption_key:
+            try:
+                prev_fernet = _derive_fernet(settings.mfa_previous_encryption_key)
+                plain = prev_fernet.decrypt(token_bytes).decode("utf-8")
+                return plain, encrypt_mfa_secret(plain)
+            except InvalidToken:
+                pass
+        raise AuthenticationError(
+            "MFA_DECRYPT_FAILED",
+            "Stored MFA credential cannot be decrypted.",
+        ) from primary_exc
+
+
 def decrypt_mfa_secret(stored_secret: str) -> str:
     """Decrypt TOTP secret supporting primary key and previous rotation key."""
-    if not stored_secret.startswith(_MFA_ENC_PREFIX):
-        return stored_secret
-    settings = get_settings()
-    token_str = stored_secret[len(_MFA_ENC_PREFIX) :]
-    fernets = [_derive_fernet(settings.mfa_encryption_key or settings.jwt_secret_key)]
-    if settings.mfa_previous_encryption_key:
-        fernets.append(_derive_fernet(settings.mfa_previous_encryption_key))
-    try:
-        return MultiFernet(fernets).decrypt(token_str.encode("utf-8")).decode("utf-8")
-    except InvalidToken as exc:
-        raise AuthenticationError("MFA_DECRYPT_FAILED", "Stored MFA credential cannot be decrypted.") from exc
+    plaintext, _ = decrypt_mfa_secret_with_rotation(stored_secret)
+    return plaintext
 
 
 def hash_token(token: str) -> str:

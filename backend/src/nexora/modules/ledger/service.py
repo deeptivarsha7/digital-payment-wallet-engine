@@ -29,7 +29,7 @@ from nexora.core.metrics import TRANSACTIONS_TOTAL
 from nexora.core.money import validate_currency, validate_positive_minor
 from nexora.modules.account.models import LedgerAccount, WalletBalance
 from nexora.modules.ledger.invariants import validate_posting_template
-from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
+from nexora.modules.ledger.models import LedgerEntry, LedgerPostingBatch, LedgerTransaction
 from nexora.modules.outbox.models import OutboxEvent
 from nexora.modules.transaction.models import TransactionStateHistory
 
@@ -353,7 +353,7 @@ async def post_double_entry_transaction(
                 f"Currency mismatch on account {acct.account_code}: expected {spec.code}, got {acct.currency}"
             )
 
-    validate_posting_template(
+    posting_phase = validate_posting_template(
         tx_type=tx_type,
         status=status,
         amount_minor=amount_minor,
@@ -364,6 +364,23 @@ async def post_double_entry_transaction(
         leg_pairs=[(locked_map[leg.account_id][1], leg.entry_type, leg.amount_minor) for leg in legs],
         existing_transaction=existing_transaction,
     )
+
+    # Verify original transaction identity & party ownership for compensating REFUND/REVERSAL postings
+    if tx_type in (TransactionType.REFUND, TransactionType.REVERSAL) and related_transaction_id is not None:
+        orig_tx = await session.get(LedgerTransaction, related_transaction_id)
+        if orig_tx is None:
+            raise LedgerInvariantError("Referenced original transaction for refund/reversal does not exist.")
+        if orig_tx.currency != spec.code:
+            raise LedgerInvariantError("Refund/reversal currency must match original transaction currency.")
+        if (
+            orig_tx.source_wallet_id != destination_wallet_id
+            or orig_tx.destination_wallet_id != source_wallet_id
+        ):
+            raise LedgerInvariantError(
+                "Refund/reversal wallet parties must mirror the original transaction wallets."
+            )
+        if amount_minor > orig_tx.amount_minor:
+            raise LedgerInvariantError("Refund/reversal amount cannot exceed original transaction amount.")
 
     # Calculate per-leg balance progression respecting each account's normal balance (DEBIT vs CREDIT)
     running_balance: dict[uuid.UUID, int] = {
@@ -437,10 +454,29 @@ async def post_double_entry_transaction(
         )
         TRANSACTIONS_TOTAL.labels(tx_type=tx.tx_type, status=tx.status, currency=tx.currency).inc()
 
+    existing_batches_res = await session.execute(
+        select(func.count(LedgerPostingBatch.id)).where(LedgerPostingBatch.transaction_id == tx.id)
+    )
+    batch_seq = int(existing_batches_res.scalar_one()) + 1
+    posting_batch = LedgerPostingBatch(
+        transaction_id=tx.id,
+        posting_phase=posting_phase.value,
+        batch_sequence=batch_seq,
+        principal_minor=amount_minor,
+        fee_minor=fee_minor,
+        currency=spec.code,
+        operation_reference=f"{tx.reference}:{posting_phase.value}:{batch_seq}:{secrets.token_hex(4).upper()}",
+        status="POSTED",
+        created_at=now,
+    )
+    session.add(posting_batch)
+    await session.flush()
+
     for leg, after_bal in zip(legs, leg_after_balances, strict=True):
         session.add(
             LedgerEntry(
                 transaction_id=tx.id,
+                posting_batch_id=posting_batch.id,
                 account_id=leg.account_id,
                 entry_type=leg.entry_type.value,
                 amount_minor=leg.amount_minor,

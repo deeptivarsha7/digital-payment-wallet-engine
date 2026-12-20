@@ -62,4 +62,4 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
   return <span className={`badge ${cls}`}>{s}</span>;
 };
 
-export { formatMinorSimple, toMinor } from "../utils/currency";
+export { formatMinorSimple, parseMajorToMinorStrict, toMinor } from "../utils/currency";

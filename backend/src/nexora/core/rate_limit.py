@@ -7,7 +7,8 @@ from collections import defaultdict, deque
 from redis.asyncio import Redis
 
 from nexora.core.config import get_settings
-from nexora.core.exceptions import RateLimitExceededError
+from nexora.core.exceptions import RateLimitExceededError, ServiceUnavailableError
+from nexora.core.metrics import RATE_LIMIT_REDIS_DEGRADED_TOTAL
 
 _SLIDING_LIMIT_LUA = """
 local key = KEYS[1]
@@ -64,8 +65,27 @@ class RateLimiter:
             await self._redis.aclose()
             self._redis = None
 
-    async def check_and_increment(self, key: str, limit: int, window_seconds: int = 60) -> int:
-        """Atomic true sliding-window counter; raises RateLimitExceededError when limit exceeded."""
+    async def check_and_increment(
+        self,
+        key: str,
+        limit: int,
+        window_seconds: int = 60,
+        *,
+        fail_closed: bool = False,
+    ) -> int:
+        """
+        Atomic true sliding-window counter.
+        When `fail_closed=True`, `redis_enabled=True`, `app_env=='production'`, and
+        `rate_limit_fail_closed_auth=True`, Redis outages reject rather than silently
+        degrading distributed auth/OTP rate protection.
+        """
+        settings = get_settings()
+        strict_fail_closed = (
+            fail_closed
+            and settings.redis_enabled
+            and settings.rate_limit_fail_closed_auth
+            and settings.app_env.lower() == "production"
+        )
         if self._redis is not None:
             try:
                 now_ms = int(time.time() * 1000)
@@ -85,9 +105,19 @@ class RateLimiter:
                 return count_val
             except RateLimitExceededError:
                 raise
-            except Exception:
-                # Fallback to local limiter if Redis temporarily drops
-                pass
+            except Exception as exc:
+                RATE_LIMIT_REDIS_DEGRADED_TOTAL.labels(fail_closed=str(strict_fail_closed).lower()).inc()
+                if strict_fail_closed:
+                    raise ServiceUnavailableError(
+                        code="RATE_LIMITER_UNAVAILABLE",
+                        message="Security rate limiter unavailable; retry shortly.",
+                    ) from exc
+        elif strict_fail_closed:
+            RATE_LIMIT_REDIS_DEGRADED_TOTAL.labels(fail_closed="true").inc()
+            raise ServiceUnavailableError(
+                code="RATE_LIMITER_UNAVAILABLE",
+                message="Security rate limiter unavailable; retry shortly.",
+            )
 
         now = time.monotonic()
         cutoff = now - window_seconds
@@ -145,8 +175,8 @@ class RateLimiter:
             return len(q)
 
     async def issue_ws_ticket(self, *, user_id: str, session_id: str, ttl_seconds: int = 30) -> str:
-        """Issue a short-lived, single-use opaque ticket for WebSocket authentication."""
-        ticket = secrets.token_urlsafe(32)
+        """Issue a short-lived, single-use opaque hex ticket compatible with Sec-WebSocket-Protocol."""
+        ticket = secrets.token_hex(24)
         payload = json.dumps({"user_id": user_id, "session_id": session_id})
         if self._redis is not None:
             try:

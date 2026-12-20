@@ -1,14 +1,14 @@
 # NexaPay (Nexora Engine) — Financial Accounting Invariants
 
-All financial invariants are enforced at **both** the domain service boundary (`nexora.modules.ledger`) and PostgreSQL database constraints/triggers (`nexora.core.db_triggers`, Alembic `0001`–`0004`).
+All financial invariants are enforced at **both** the domain service boundary (`nexora.modules.ledger`) and PostgreSQL database constraints/triggers (`nexora.core.db_triggers`, Alembic `0001`–`0005`).
 
 ## 1. Zero-Sum Double-Entry & Header Reconciliation
-Every transaction in `ledger_transactions` generates immutable rows in `ledger_entries`:
-- **Balanced Legs**: $\sum \text{DEBIT} = \sum \text{CREDIT}$ per `transaction_id`, sharing one ISO-4217 currency (`CHECK currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')`).
-- **Header-to-Leg Matching (`PostingTemplate` + Trigger)**:
-  - Domain layer (`validate_posting_template` in `modules/ledger/invariants.py`) verifies leg count, account types, wallet ownership, non-zero positive `amount_minor` (`<= 10^14`), non-negative `fee_minor`, and `total_debit == total_credit == amount_minor + fee_minor` for every supported `tx_type` (`FUNDING`, `TRANSFER`, `WITHDRAWAL`, `MERCHANT_PAYMENT`, `MERCHANT_SETTLEMENT`, `REFUND`/`REVERSAL`).
-  - PostgreSQL commit trigger `fn_verify_balanced_ledger_tx` independently verifies that `v_debits >= v_tx_amount + v_tx_fee` and `(v_debits % (v_tx_amount + v_tx_fee)) == 0`, strictly requiring `v_debits = v_tx_amount + v_tx_fee` for all single-phase transactions (`v_tx_type <> 'WITHDRAWAL'`).
-- **No Empty Posted Transactions**: `trg_verify_posted_tx_has_entries` forbids committing `SUCCEEDED`, `PARTIALLY_REFUNDED`, `REFUNDED`, or `REVERSED` rows without at least 2 balanced ledger entries.
+Every transaction in `ledger_transactions` generates immutable `ledger_posting_batches` and rows in `ledger_entries`:
+- **Balanced Legs**: $\sum \text{DEBIT} = \sum \text{CREDIT}$ per `posting_batch_id` and `transaction_id`, sharing one ISO-4217 currency (`CHECK currency IN ('INR','USD','EUR','GBP','SGD','AED','JPY','BHD')`).
+- **Header-to-Batch & Per-Leg Matching (`PostingTemplate` + Triggers)**:
+  - Domain layer (`validate_posting_template` in `modules/ledger/invariants.py`) verifies leg count, account types, wallet ownership, `SYSTEM_FEE_REVENUE` allocation, `related_transaction_id` party consistency, non-zero positive `amount_minor` (`<= 10^14`), non-negative `fee_minor`, and `total_debit == total_credit == amount_minor + fee_minor`, returning the canonical `PostingPhase` (`CREDIT`, `TRANSFER`, `HOLD`, `CAPTURE`, `RELEASE`, `PAYMENT`, `SETTLEMENT`, `REFUND`, `REVERSAL`, `ADJUSTMENT`).
+  - PostgreSQL triggers `trg_verify_posting_batch_phase` (`fn_verify_posting_batch_phase`) and `trg_verify_balanced_ledger_tx` (`fn_verify_balanced_ledger_tx`) verify allowed batch phases per `tx_type`, require a `HOLD` batch before withdrawal `CAPTURE`/`RELEASE`, match `principal_minor`/`fee_minor` against the transaction header, and require each `posting_batch_id` entry sum to equal `principal_minor + fee_minor` exactly.
+- **No Empty Posted Transactions & Immutable Headers**: `trg_verify_posted_tx_has_entries` forbids committing `SUCCEEDED`, `PARTIALLY_REFUNDED`, `REFUNDED`, or `REVERSED` rows without `>= 1` `POSTED` batch and `>= 2` balanced entries, while `trg_protect_ledger_transaction_header` (`fn_protect_ledger_transaction_header`) locks posted financial header identity fields and enforces legal transaction FSM transitions and monotonic `refunded_amount_minor` updates.
 
 ## 2. Normal-Balance Model & Projection Integrity
 - `WALLET_AVAILABLE` and `WALLET_HELD` are `LIABILITY` / `CREDIT`-normal (`balance = SUM(CREDIT) - SUM(DEBIT) >= 0`).
@@ -23,8 +23,9 @@ Conflicting mutations serialize safely without claiming global `SERIALIZABLE` is
 4. Reject `FROZEN`/`SUSPENDED`/`CLOSED` source or destination wallets (`409`).
 5. Validate non-negative customer balance (`409 INSUFFICIENT_FUNDS`), write entries/projections/outbox atomically, and commit.
 
-## 4. Append-Only Immutability & Concurrency Partial Indexes
-- `ledger_entries` & `audit_logs` enforce `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers plus `REVOKE UPDATE, DELETE, TRUNCATE ... FROM PUBLIC`.
+## 4. Append-Only Immutability, Least-Privilege Roles & Concurrency Partial Indexes
+- `ledger_entries`, `ledger_posting_batches`, and `audit_logs` enforce `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` immutability triggers (`fn_immutable_ledger_entries`, `fn_immutable_posting_batches`), `ledger_transactions` blocks deletes (`fn_forbid_delete_transactions`), and least-privilege runtime DB roles (`nexora_migrator`, `nexora_app`, `nexora_readonly` via `REVOKE UPDATE, DELETE, TRUNCATE ... FROM PUBLIC, nexora_app`) restrict application writes to append-only operations.
+- Partial unique index `uq_active_hold_per_tx` guarantees at most one active `wallet_holds` lock per withdrawal transaction, while unique batch indexes (`uq_posting_batch_tx_phase`, `uq_posting_batch_withdrawal_terminal`, `uq_posting_batch_single_phase`) prevent duplicate phase posting or withdrawal over-capture.
 - Partial unique index `uq_open_dispute_per_tx` enforces at most one `OPEN`/`UNDER_REVIEW` dispute per transaction under concurrency (`409 DISPUTE_ALREADY_OPEN`).
 - Partial unique index `uq_open_recon_discrepancy` deduplicates concurrent `OPEN` reconciliation discrepancies.
 

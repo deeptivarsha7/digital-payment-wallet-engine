@@ -9,7 +9,6 @@ from collections.abc import Sequence
 from sqlalchemy import text
 
 from alembic import op
-from nexora.core.db_triggers import PG_INVARIANT_STATEMENTS
 
 revision: str = "0002_hardening_invariants"
 down_revision: str | Sequence[str] | None = "0001_initial_nexora"
@@ -74,8 +73,6 @@ def upgrade() -> None:
             "ADD COLUMN IF NOT EXISTS details_json JSONB NOT NULL DEFAULT '{}'::jsonb"
         )
     )
-    for stmt in PG_INVARIANT_STATEMENTS:
-        op.execute(text(stmt))
 
 
 def downgrade() -> None:

@@ -1,0 +1,50 @@
+from pydantic import BaseModel, EmailStr, Field
+
+
+class RegisterRequest(BaseModel):
+    email: EmailStr
+    phone: str = Field(min_length=8, max_length=24)
+    full_name: str = Field(min_length=2, max_length=150)
+    password: str = Field(min_length=8, max_length=128)
+    device_name: str = Field(default="Web Browser", max_length=120)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=8)
+    device_name: str = Field(default="Web Browser", max_length=120)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str | None = Field(default=None, min_length=10, max_length=256)
+
+
+class VerifyOtpRequest(BaseModel):
+    channel: str = Field(pattern="^(email|phone)$")
+    otp: str = Field(min_length=4, max_length=12)
+
+
+class PasswordResetRequest(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    email: EmailStr
+    reset_token: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class MfaVerifyRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=8)
+
+
+class StepUpRequest(BaseModel):
+    password: str | None = None
+    totp_code: str | None = None

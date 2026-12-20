@@ -1,8 +1,10 @@
-# NexaPay — Digital Wallet & Double-Entry Ledger Engine
+# NexaPay (Nexora Engine) — Digital Wallet & Double-Entry Ledger Engine
 
 **One Tap. Infinite Possibilities.** *A smarter payment experience.*
 
-NexaPay is an ACID-compliant digital wallet platform and append-only double-entry accounting engine built with **Python 3.12, FastAPI, SQLAlchemy 2.0 (`asyncio` + `asyncpg`), PostgreSQL 18, Redis, Kafka, React 19, TypeScript, and Vite**. Every balance movement is recorded as balanced, immutable debit/credit ledger entries in 64-bit integer minor units with deterministic PostgreSQL row-level locking, serialized spending-limit enforcement, durable database idempotency reservation, HMAC-signed provider webhooks, claim/lease transactional outbox publishing, keyset-paginated reconciliation, and full-stack observability.
+NexaPay (powered by the **Nexora** modular-monolith Python engine in `backend/src/nexora`) is a production-inspired digital wallet platform and append-only double-entry accounting system built with **Python 3.12, FastAPI, SQLAlchemy 2.0 (`asyncio` + `asyncpg`), PostgreSQL 18, Redis, Kafka, React 19, TypeScript, and Vite**. Every balance movement is recorded as balanced, immutable debit/credit ledger entries grouped into `ledger_posting_batches` in 64-bit integer minor units with deterministic PostgreSQL row-level locking, serialized spending-limit enforcement, durable database idempotency reservation, HMAC-signed provider webhooks, claim/lease transactional outbox publishing, keyset-paginated reconciliation, least-privilege PostgreSQL roles, and Prometheus/Grafana observability.
+
+> **Scope Disclosure**: External rails are simulated deterministically in-process via `SimulatorProviderAdapter` (`modules/provider_sim`, supporting delays, failures, duplicate webhooks, and `UNKNOWN` states via durable PostgreSQL `scheduled_jobs`) for testing and portfolio verification. No live bank/card networks or PCI-DSS compliance are claimed.
 
 ---
 
@@ -47,8 +49,11 @@ See deep-dive technical docs:
 - [Relational ER Diagram & Accounting Model](docs/database/SCHEMA.md)
 - [End-to-End Payment Workflows](docs/workflows/PAYMENT_WORKFLOWS.md)
 - [REST API & WebSocket Specification](docs/api/API_SPEC.md)
-- [Security & Threat Model](docs/security/SECURITY.md)
-- [Verification & Benchmark Report](docs/test-reports/VERIFICATION_REPORT.md)
+- [Security & Threat Model](docs/security/SECURITY.md) & [Vulnerability Disclosure Policy](SECURITY.md)
+- [Operations Runbook](docs/OPERATIONS.md) · [Deployment Guide](docs/DEPLOYMENT.md)
+- [Failure Scenarios](docs/FAILURE_SCENARIOS.md) · [Disaster Recovery](docs/DISASTER_RECOVERY.md)
+- Architecture Decision Records: [ADR-001 (Modular Monolith & Ledger)](docs/DECISIONS/ADR-001-modular-monolith-and-double-entry.md) · [ADR-002 (Locking & Posting Batches)](docs/DECISIONS/ADR-002-deterministic-locking-and-posting-batches.md) · [ADR-003 (Outbox & Scheduled Jobs)](docs/DECISIONS/ADR-003-outbox-and-scheduled-jobs.md)
+- [Verification & Benchmark Report](docs/test-reports/VERIFICATION_REPORT.md) · [MIT License](LICENSE)
 
 ---
 
@@ -57,18 +62,20 @@ See deep-dive technical docs:
 ```text
 payment_system/
 ├── backend/
-│   ├── alembic/                     # Async Alembic env + 0001..0004 migrations & PG triggers
+│   ├── alembic/                     # Async Alembic env + frozen 0001..0005 migrations & PG triggers
 │   ├── src/nexora/
-│   │   ├── core/                    # Config validator, DB engine, triggers, money, security, metrics
+│   │   ├── core/                    # Config validator, DB engine, least-privilege roles, triggers, money, security, metrics
 │   │   ├── modules/                 # auth, wallet, ledger, transfer, funding, withdrawal, merchant,
 │   │   │                            # refund, dispute, recurring, risk, reconciliation, outbox, admin
-│   │   └── workers/reconciler.py    # Standalone reconciliation, UNKNOWN recovery & maintenance CLI
-│   └── tests/                       # Unit, Hypothesis, security, DB-invariant, concurrency & E2E tests
-├── frontend/                        # React 19, TypeScript, Vite UI + Nginx reverse proxy config
-├── infrastructure/                  # Postgres init SQL, Prometheus scrape config, Grafana dashboard, k6
-├── docs/                            # Mermaid ER & Sequence diagrams, API specs, workflows, verification report
-├── scripts/run_local_stack.py       # One-command local PostgreSQL 18 + Alembic + Seed + API launcher
-└── docker-compose.yml               # Full Postgres, Redis, Kafka, Backend, Reconciler, Frontend, Prometheus, Grafana
+│   │   └── workers/                 # Dedicated processes: outbox_worker, notification_worker,
+│   │                                # scheduled_jobs_worker, recurring_worker, reconciler
+│   └── tests/                       # Unit, Hypothesis, security, role-privilege, concurrency & migration tests
+├── frontend/                        # React 19, TypeScript, Vite UI, Vitest unit tests, Playwright E2E, Nginx config
+├── infrastructure/                  # Postgres role bootstrap/init scripts, Prometheus, Grafana dashboard, k6
+├── docs/                            # ADRs, runbooks, Mermaid ER/Sequence diagrams, workflows, verification report
+├── scripts/                         # run_local_stack.py launcher & http_benchmark.py live TCP benchmark
+├── docker-compose.yml               # Local stack: Postgres 18, Redis, Kafka, migrator, API, workers, Prometheus, Grafana
+└── docker-compose.prod.yml          # Hardened override: nexora_app runtime role, strict secrets, stripped internal ports
 ```
 
 ---
@@ -98,12 +105,22 @@ Open:
 ### Option B: Full Containerized Stack (Docker Compose)
 
 ```bash
+# 1. Configure secrets first (generate 3 independent 256-bit keys for JWT, webhooks, and MFA)
+cp .env.example .env
+python -c "import secrets; [print(secrets.token_hex(32)) for _ in range(3)]"
+# Populate JWT_SECRET_KEY, PROVIDER_WEBHOOK_SECRET, MFA_ENCRYPTION_KEY, and DB/Redis passwords in .env
+
+# 2. Local development / demo stack (runs migrator -> backend -> dedicated workers)
 docker compose up --build
-# Optional standalone reconciliation CronJob worker:
-docker compose --profile worker run --rm reconciler python -m nexora.workers.reconciler --once --strict
+
+# 3. Hardened production-style override (nexora_app least-privilege DB role, fail-closed auth rate limits, stripped internal ports)
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+
+# Optional windowed reconciliation & maintenance CLI:
+docker compose --profile worker run --rm reconciler python -m nexora.workers.reconciler --once --window-hours 24 --strict
 ```
 
-Endpoints in Compose: Frontend (`http://localhost:5173`), API (`http://localhost:8000/docs`), Prometheus (`http://localhost:9090`), Grafana (`http://localhost:3000`).
+Endpoints in local dev Compose: Frontend (`http://localhost:5173`), API (`http://localhost:8000/docs`), Prometheus (`http://localhost:9090`), Grafana (`http://localhost:3000`). See [Deployment Guide](docs/DEPLOYMENT.md) for credential requirements.
 
 ---
 
@@ -122,17 +139,18 @@ For local testing after running `nexora.seed` (never exposed in customer-facing 
 
 ## Verification & Benchmark Results
 
-All checks executed against real **PostgreSQL 18.4**:
+All checks executed against real **PostgreSQL 18.4** (see full details in [Verification & Benchmark Report](docs/test-reports/VERIFICATION_REPORT.md)):
 
-- **Ruff Lint**: `ruff check src tests alembic` -> **All checks passed**
-- **Mypy Type Check**: `mypy src` -> **Success: no issues found in 90 source files**
-- **Alembic Lifecycle**: `alembic upgrade head && alembic downgrade base && alembic upgrade head` (`0001` -> `0002` -> `0003` -> `0004`) -> **Passed**
-- **Backend Automated Test Suite (`pytest -v --tb=short`)**: **32 / 32 passed in 131.36s** (`0` warnings, `0` failures)
+- **Ruff Lint**: `ruff check src tests alembic` -> **All checks passed!**
+- **Mypy Type Check**: `mypy --config-file pyproject.toml src` -> **Success: no issues found in 98 source files**
+- **Alembic Lifecycle**: `alembic upgrade head && alembic downgrade base && alembic upgrade head` (`0001` -> `0002` -> `0003` -> `0004` -> `0005`) -> **Passed** cleanly with least-privilege DB roles (`nexora_migrator`, `nexora_app`, `nexora_readonly`), posting batches, immutable headers, and non-destructive `0004` MFA secret downgrade
+- **Backend Automated Test Suite (`pytest -c pyproject.toml tests -v --tb=short`)**: **39 / 39 passed in 95.51s (0:01:35)** (`0` warnings, `0` skipped, `0` failures) on migration-initialized schema (`alembic upgrade head`)
   - `100` concurrent `₹100` withdrawals against `₹1,000` balance -> **10 succeeded (`201`), 90 rejected (`409`)**, final balance `₹0.00`
   - Daily spending limit boundary race (`5` simultaneous requests at limit) -> **1 succeeded (`201`), 4 blocked (`403`)**
   - Concurrent partial refunds (`3` simultaneous refunds on `₹100`) -> **2 succeeded (`201`), 1 rejected (`422`)**
   - `10 A -> B` + `10 B -> A` simultaneous transfers -> **20/20 succeeded, 0 deadlocks**
-  - `5`-way concurrent refresh rotation -> **1 succeeded (`200`), 4 blocked (`401`)**, cross-session step-up & MFA password bypass blocked (`401`), encrypted TOTP (`enc:v1:...`), and isolated rejected risk audit persistence verified
-  - Hypothesis property-based minor-unit & zero-sum conservation tests, PostgreSQL `PostingTemplate` + header/leg reconciliation & `wallet_balances` ownership triggers, and clean empty-DB Alembic migration parity test
-- **Reconciliation & `UNKNOWN` Recovery CLI (`python -m nexora.workers.reconciler --once --strict`)**: **Passed (`exit 0`)**, `16` accounts audited, `0` unbalanced transactions, `0` projection drift
-- **Frontend Suite & Build (`npm test && tsc -b && vite build`)**: **7 / 7 Vitest passed** + **Built in 16.37s** (`✓ 1606 modules transformed`)
+  - `5`-way concurrent refresh rotation -> **1 succeeded (`200`), 4 blocked (`401`)**, `Sec-WebSocket-Protocol` single-use tickets, MFA key rotation (`mfa_previous_encryption_key`), durable `ScheduledJob` delayed webhooks, and direct `nexora_app`/`nexora_readonly` DB role permission checks
+  - Hypothesis property-based minor-unit & zero-sum conservation tests, PostgreSQL `PostingTemplate`, `ledger_posting_batches`, header immutability & FSM triggers, and clean empty-DB Alembic migration parity test
+- **Reconciliation & `UNKNOWN` Recovery CLI (`python -m nexora.workers.reconciler --once --strict`)**: **Passed (`exit 0`)**, `16` accounts audited, `0` unbalanced transactions, `0` projection drift (`window_hours=24`)
+- **Frontend Suite, Build & Browser E2E**: **7 / 7 Vitest passed in `3.67s`** · **`tsc -b && vite build` succeeded in `10.40s`** (`✓ 1607 modules transformed.`) · **Playwright headless Edge Chromium E2E `1 / 1 passed (11.6s)`**
+- **Live 2-Worker TCP HTTP Benchmark (`scripts/http_benchmark.py`)**: `wallet_reads_100` **`134.13 RPS`** (`p95=678.21ms`); `shared_wallet_transfers` (`1`/`10`/`24` concurrency) **`18.88`/`27.23`/`20.83 RPS`** (`0` errors); `independent_wallet_transfers` (`1`/`10`/`50`/`100` concurrency vs shared hot recipient) **`20.89`/`30.23`/`25.57`/`12.76 RPS`** (`0` errors)

@@ -75,8 +75,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const { ticket } = await apiRequest<{ ticket: string }>("/auth/ws-ticket", { method: "POST" });
         if (cancelled) return;
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const wsUrl = `${proto}//${window.location.host}/ws/notifications?ticket=${encodeURIComponent(ticket)}`;
-        ws = new WebSocket(wsUrl);
+        const wsUrl = `${proto}//${window.location.host}/ws/notifications`;
+        ws = new WebSocket(wsUrl, ["nexora.v1", `nexora.ticket.${ticket}`]);
         ws.onopen = () => {
           attempt = 0;
           setWsConnected(true);

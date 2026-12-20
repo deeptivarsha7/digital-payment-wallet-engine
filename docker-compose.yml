@@ -1,16 +1,42 @@
+# Local / Demonstration Docker Compose topology (Postgres 18, single-node Redis & Kafka)
+# For production hardening, combine with `docker-compose.prod.yml` and strong secrets in `.env`:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+x-common-backend-env: &common-backend-env
+  APP_NAME: NexaPay
+  APP_ENV: ${APP_ENV:-development}
+  DEBUG: ${DEBUG:-true}
+  ENABLE_DEV_OTP_ECHO: ${ENABLE_DEV_OTP_ECHO:-true}
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-nexora_app}:${POSTGRES_APP_PASSWORD:-nexora_app_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
+  DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
+  REDIS_ENABLED: ${REDIS_ENABLED:-true}
+  REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:-nexora_redis_dev_pass}@redis:6379/0}
+  RATE_LIMIT_FAIL_CLOSED_AUTH: ${RATE_LIMIT_FAIL_CLOSED_AUTH:-false}
+  KAFKA_ENABLED: ${KAFKA_ENABLED:-true}
+  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-change-this-256-bit-nexora-secret-key-for-local-testing-2026}
+  PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:-dev-only-provider-webhook-hmac-secret-2026}
+  MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-dev-only-independent-mfa-totp-encryption-key-2026-nexora}
+  MFA_PREVIOUS_ENCRYPTION_KEY: ${MFA_PREVIOUS_ENCRYPTION_KEY:-}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:5173","http://localhost:80"]}
+  RECONCILIATION_WINDOW_HOURS: ${RECONCILIATION_WINDOW_HOURS:-24}
+
 services:
   postgres:
     image: postgres:18-alpine
-    container_name: nexora-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nexora}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexora_dev_pass}
       POSTGRES_DB: ${POSTGRES_DB:-nexora_wallet}
+      POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:-nexora_migrator_dev_pass}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-nexora_app_dev_pass}
+      POSTGRES_READONLY_PASSWORD: ${POSTGRES_READONLY_PASSWORD:-nexora_ro_dev_pass}
     ports:
       - "5432:5432"
     volumes:
       - nexora_pgdata:/var/lib/postgresql
-      - ./infrastructure/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./infrastructure/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./infrastructure/postgres/02-bootstrap-roles.sh:/docker-entrypoint-initdb.d/02-bootstrap-roles.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-nexora} -d $${POSTGRES_DB:-nexora_wallet}"]
       interval: 5s
@@ -19,21 +45,19 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: nexora-redis
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"${REDIS_PASSWORD:-nexora_redis_dev_pass}\""]
     ports:
       - "6379:6379"
     volumes:
       - nexora_redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-nexora_redis_dev_pass}\" ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   kafka:
     image: apache/kafka:3.8.0
-    container_name: nexora-kafka
     ports:
       - "9092:9092"
     environment:
@@ -55,11 +79,25 @@ services:
       timeout: 10s
       retries: 12
 
+  migrator:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *common-backend-env
+      # Migrator connects as schema owner (`nexora`), never as restricted runtime role `nexora_app`
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
+    command: ["sh", "-c", "alembic upgrade head && python -m nexora.seed"]
+    restart: "no"
+
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: nexora-backend
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,58 +105,99 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     environment:
-      APP_NAME: NexaPay
-      APP_ENV: production
-      DEBUG: "false"
-      ENABLE_DEV_OTP_ECHO: "false"
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
-      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
-      REDIS_ENABLED: "true"
-      REDIS_URL: redis://redis:6379/0
-      KAFKA_ENABLED: "true"
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set strong random JWT_SECRET_KEY (>=32 chars) in .env}
-      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:?Set strong random PROVIDER_WEBHOOK_SECRET (>=32 chars) in .env}
-      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set strong MFA_ENCRYPTION_KEY (>=32 chars) in .env}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      CORS_ORIGINS: '["http://localhost:5173","http://localhost:80"]'
+      <<: *common-backend-env
+      ENABLE_BACKGROUND_WORKERS: "false"
     ports:
       - "8000:8000"
+    command: ["uvicorn", "nexora.main:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
       interval: 10s
       timeout: 5s
       retries: 10
 
+  outbox-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    environment:
+      <<: *common-backend-env
+    command: ["python", "-m", "nexora.workers.outbox_worker"]
+
+  notification-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    environment:
+      <<: *common-backend-env
+    command: ["python", "-m", "nexora.workers.notification_worker"]
+
+  provider-jobs-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    environment:
+      <<: *common-backend-env
+    command: ["python", "-m", "nexora.workers.scheduled_jobs_worker"]
+
+  recurring-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    environment:
+      <<: *common-backend-env
+    command: ["python", "-m", "nexora.workers.recurring_worker"]
+
   reconciler:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: nexora-reconciler
-    profiles: ["worker"]
     depends_on:
       postgres:
         condition: service_healthy
-      backend:
+      redis:
         condition: service_healthy
+      kafka:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     environment:
-      APP_NAME: NexaPay
-      APP_ENV: production
-      DEBUG: "false"
-      ENABLE_DEV_OTP_ECHO: "false"
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
-      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set strong random JWT_SECRET_KEY (>=32 chars) in .env}
-      PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:?Set strong random PROVIDER_WEBHOOK_SECRET (>=32 chars) in .env}
-      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set strong MFA_ENCRYPTION_KEY (>=32 chars) in .env}
+      <<: *common-backend-env
     command: ["python", "-m", "nexora.workers.reconciler", "--interval", "3600"]
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
-    container_name: nexora-frontend
     depends_on:
       backend:
         condition: service_healthy
@@ -132,7 +211,6 @@ services:
 
   prometheus:
     image: prom/prometheus:v2.55.1
-    container_name: nexora-prometheus
     volumes:
       - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - nexora_promdata:/prometheus
@@ -141,7 +219,6 @@ services:
 
   grafana:
     image: grafana/grafana:11.3.0
-    container_name: nexora-grafana
     depends_on:
       - prometheus
     environment:

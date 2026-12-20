@@ -8,8 +8,11 @@ import uuid
 from collections.abc import AsyncGenerator
 
 import pytest_asyncio
+from alembic.config import Config as AlembicConfig
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+
+from alembic import command
 
 _test_db_url = os.environ.get("TEST_DATABASE_URL")
 if _test_db_url:
@@ -37,7 +40,7 @@ from nexora.core.database import (  # noqa: E402
     get_engine,
     get_session_factory,
 )
-from nexora.core.db_triggers import PG_INVARIANT_STATEMENTS  # noqa: E402
+from nexora.core.rate_limit import rate_limiter  # noqa: E402
 from nexora.main import create_app  # noqa: E402
 
 
@@ -116,10 +119,18 @@ async def prepare_database() -> AsyncGenerator[None, None]:
     configure_database(settings.database_url)
     engine = get_engine()
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
-        for stmt in PG_INVARIANT_STATEMENTS:
-            await conn.execute(text(stmt))
+        await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+        await conn.execute(text("CREATE SCHEMA public"))
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto"))
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\""))
+
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    alembic_cfg = AlembicConfig(os.path.join(backend_dir, "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
+    # Ensure env.py resolves current test database URL rather than container defaults
+    os.environ["DATABASE_URL"] = settings.database_url
+    os.environ["DATABASE_SYNC_URL"] = settings.database_sync_url
+    command.upgrade(alembic_cfg, "head")
     try:
         yield
     finally:
@@ -140,11 +151,21 @@ async def clean_db(prepare_database: None) -> AsyncGenerator[None, None]:
         if table_names:
             joined = ", ".join(table_names)
             await session.execute(text("ALTER TABLE ledger_entries DISABLE TRIGGER trg_no_truncate_ledger_entries"))
+            await session.execute(text("ALTER TABLE ledger_posting_batches DISABLE TRIGGER trg_no_truncate_posting_batches"))
+            await session.execute(text("ALTER TABLE ledger_transactions DISABLE TRIGGER trg_no_truncate_ledger_transactions"))
             await session.execute(text("ALTER TABLE audit_logs DISABLE TRIGGER trg_no_truncate_audit_logs"))
             await session.execute(text(f"TRUNCATE TABLE {joined} RESTART IDENTITY CASCADE"))
             await session.execute(text("ALTER TABLE audit_logs ENABLE TRIGGER trg_no_truncate_audit_logs"))
+            await session.execute(text("ALTER TABLE ledger_transactions ENABLE TRIGGER trg_no_truncate_ledger_transactions"))
+            await session.execute(text("ALTER TABLE ledger_posting_batches ENABLE TRIGGER trg_no_truncate_posting_batches"))
             await session.execute(text("ALTER TABLE ledger_entries ENABLE TRIGGER trg_no_truncate_ledger_entries"))
             await session.commit()
+    rate_limiter._local_windows.clear()
+    rate_limiter._local_ws_tickets.clear()
+    if rate_limiter._redis is not None:
+        keys = await rate_limiter._redis.keys("nexora:*")
+        if keys:
+            await rate_limiter._redis.delete(*keys)
     yield
 
 

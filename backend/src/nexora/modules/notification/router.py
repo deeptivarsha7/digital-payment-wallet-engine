@@ -15,6 +15,7 @@ from nexora.core.config import get_settings
 from nexora.core.database import get_db, get_session_factory
 from nexora.core.enums import UserStatus
 from nexora.core.exceptions import NotFoundError
+from nexora.core.metrics import WS_CONNECTIONS_ACTIVE, WS_NOTIFICATIONS_SENT_TOTAL
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.models import UserSession
@@ -36,12 +37,20 @@ class NotificationWebSocketHub:
         self._lock = asyncio.Lock()
         self._instance_id = uuid.uuid4().hex
 
-    async def connect(self, user_id: str, ws: WebSocket, *, max_connections: int = 5) -> bool:
+    async def connect(
+        self,
+        user_id: str,
+        ws: WebSocket,
+        *,
+        max_connections: int = 5,
+        subprotocol: str | None = None,
+    ) -> bool:
         async with self._lock:
             if len(self._connections[user_id]) >= max_connections:
                 return False
-            await ws.accept()
+            await ws.accept(subprotocol=subprotocol)
             self._connections[user_id].add(ws)
+            WS_CONNECTIONS_ACTIVE.set(sum(len(s) for s in self._connections.values()))
             return True
 
     async def disconnect(self, user_id: str, ws: WebSocket) -> None:
@@ -51,6 +60,7 @@ class NotificationWebSocketHub:
                 conns.discard(ws)
                 if not conns:
                     del self._connections[user_id]
+            WS_CONNECTIONS_ACTIVE.set(sum(len(s) for s in self._connections.values()))
 
     async def _push_local(self, user_id: str, payload: dict[str, Any]) -> None:
         async with self._lock:
@@ -62,6 +72,7 @@ class NotificationWebSocketHub:
         for ws in targets:
             try:
                 await ws.send_text(msg)
+                WS_NOTIFICATIONS_SENT_TOTAL.inc()
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -189,25 +200,7 @@ async def mark_all_read(
     return {"status": "all_marked_read"}
 
 
-async def notifications_websocket_endpoint(ws: WebSocket, ticket: str = Query(...)) -> None:
-    settings = get_settings()
-    origin = ws.headers.get("origin")
-    if origin and origin not in settings.cors_origins:
-        await ws.close(code=4403)
-        return
-
-    ticket_data = await rate_limiter.consume_ws_ticket(ticket)
-    if not ticket_data:
-        await ws.close(code=4401)
-        return
-
-    try:
-        user_uuid = uuid.UUID(ticket_data["user_id"])
-        sess_uuid = uuid.UUID(ticket_data["session_id"])
-    except (KeyError, ValueError):
-        await ws.close(code=4401)
-        return
-
+async def _is_ws_session_active(user_uuid: uuid.UUID, sess_uuid: uuid.UUID) -> bool:
     factory = get_session_factory()
     async with factory() as db:
         user = await db.get(User, user_uuid)
@@ -220,11 +213,59 @@ async def notifications_websocket_endpoint(ws: WebSocket, ticket: str = Query(..
             or sess.expires_at <= datetime.now(UTC)
             or sess.user_id != user.id
         ):
-            await ws.close(code=4401)
-            return
+            return False
+        return True
+
+
+def _extract_ws_ticket(ws: WebSocket, query_ticket: str | None) -> tuple[str | None, str | None]:
+    """
+    Extract WebSocket ticket from `Sec-WebSocket-Protocol` (`nexora.ticket.<token>`) so
+    live browsers avoid leaking tickets in URL query strings, while preserving query fallback.
+    """
+    raw_protos = ws.headers.get("sec-websocket-protocol", "")
+    protos = [p.strip() for p in raw_protos.split(",") if p.strip()]
+    negotiated_proto = "nexora.v1" if "nexora.v1" in protos else None
+    for proto in protos:
+        if proto.startswith("nexora.ticket."):
+            return proto.removeprefix("nexora.ticket."), negotiated_proto
+    return query_ticket, negotiated_proto
+
+
+async def notifications_websocket_endpoint(ws: WebSocket, ticket: str | None = Query(default=None)) -> None:
+    settings = get_settings()
+    origin = ws.headers.get("origin")
+    if origin and origin not in settings.cors_origins:
+        await ws.close(code=4403)
+        return
+
+    resolved_ticket, negotiated_proto = _extract_ws_ticket(ws, ticket)
+    if not resolved_ticket:
+        await ws.close(code=4401)
+        return
+
+    ticket_data = await rate_limiter.consume_ws_ticket(resolved_ticket)
+    if not ticket_data:
+        await ws.close(code=4401)
+        return
+
+    try:
+        user_uuid = uuid.UUID(ticket_data["user_id"])
+        sess_uuid = uuid.UUID(ticket_data["session_id"])
+    except (KeyError, ValueError):
+        await ws.close(code=4401)
+        return
+
+    if not await _is_ws_session_active(user_uuid, sess_uuid):
+        await ws.close(code=4401)
+        return
 
     user_id = str(user_uuid)
-    accepted = await ws_hub.connect(user_id, ws, max_connections=settings.ws_max_connections_per_user)
+    accepted = await ws_hub.connect(
+        user_id,
+        ws,
+        max_connections=settings.ws_max_connections_per_user,
+        subprotocol=negotiated_proto,
+    )
     if not accepted:
         await ws.close(code=4429)
         return
@@ -232,11 +273,18 @@ async def notifications_websocket_endpoint(ws: WebSocket, ticket: str = Query(..
     try:
         await ws.send_json({"type": "CONNECTED", "user_id": user_id})
         while True:
-            # Keep socket alive and allow ping/pong heartbeats from client
-            data = await ws.receive_text()
-            if data == "ping":
-                await ws.send_text("pong")
+            try:
+                data = await asyncio.wait_for(ws.receive_text(), timeout=30.0)
+                if data == "ping":
+                    await ws.send_text("pong")
+            except TimeoutError:
+                pass
+            if not await _is_ws_session_active(user_uuid, sess_uuid):
+                await ws.close(code=4401)
+                break
     except WebSocketDisconnect:
         await ws_hub.disconnect(user_id, ws)
     except Exception:
+        await ws_hub.disconnect(user_id, ws)
+    finally:
         await ws_hub.disconnect(user_id, ws)

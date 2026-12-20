@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from sqlalchemy import text
 
 from alembic import op
-from nexora.core.db_triggers import PG_INVARIANT_STATEMENTS
 
 revision: str = "0003_audit_remediation"
 down_revision: str | Sequence[str] | None = "0002_hardening_invariants"
@@ -101,8 +100,32 @@ def upgrade() -> None:
             )
         )
 
-    # 5. Re-apply invariant triggers including BEFORE TRUNCATE & least-privilege revokes
-    for stmt in PG_INVARIANT_STATEMENTS:
+    # 5. Freeze 0003 BEFORE TRUNCATE triggers & PUBLIC DDL revocations inline
+    for stmt in (
+        """
+        CREATE OR REPLACE FUNCTION fn_forbid_truncate()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            RAISE EXCEPTION 'TRUNCATE is forbidden on immutable financial audit table %', TG_TABLE_NAME;
+        END;
+        $$ LANGUAGE plpgsql;
+        """,
+        "DROP TRIGGER IF EXISTS trg_no_truncate_ledger_entries ON ledger_entries;",
+        """
+        CREATE TRIGGER trg_no_truncate_ledger_entries
+        BEFORE TRUNCATE ON ledger_entries
+        FOR EACH STATEMENT
+        EXECUTE FUNCTION fn_forbid_truncate();
+        """,
+        "DROP TRIGGER IF EXISTS trg_no_truncate_audit_logs ON audit_logs;",
+        """
+        CREATE TRIGGER trg_no_truncate_audit_logs
+        BEFORE TRUNCATE ON audit_logs
+        FOR EACH STATEMENT
+        EXECUTE FUNCTION fn_forbid_truncate();
+        """,
+        "REVOKE UPDATE, DELETE, TRUNCATE ON ledger_entries, audit_logs FROM PUBLIC;",
+    ):
         op.execute(text(stmt))
 
 

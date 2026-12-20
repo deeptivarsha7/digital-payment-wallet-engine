@@ -7,13 +7,13 @@ from nexora.modules.auth.models import UserCredential, UserSession
 from nexora.modules.dispute.models import Dispute
 from nexora.modules.funding.models import PaymentMethod
 from nexora.modules.idempotency.models import IdempotencyRecord
-from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
+from nexora.modules.ledger.models import LedgerEntry, LedgerPostingBatch, LedgerTransaction
 from nexora.modules.limits.models import TransactionLimit
 from nexora.modules.merchant.models import Merchant, MerchantPaymentLink, MerchantSettlement
 from nexora.modules.notification.models import Notification
 from nexora.modules.outbox.models import OutboxEvent, ProcessedEvent
 from nexora.modules.payment_request.models import PaymentRequest
-from nexora.modules.provider_sim.models import ProviderTransaction, WebhookEvent
+from nexora.modules.provider_sim.models import ProviderTransaction, ScheduledJob, WebhookEvent
 from nexora.modules.reconciliation.models import ReconciliationDiscrepancy, ReconciliationRun
 from nexora.modules.recurring.models import RecurringPayment
 from nexora.modules.refund.models import Refund
@@ -28,6 +28,7 @@ __all__ = [
     "IdempotencyRecord",
     "LedgerAccount",
     "LedgerEntry",
+    "LedgerPostingBatch",
     "LedgerTransaction",
     "Merchant",
     "MerchantPaymentLink",
@@ -43,6 +44,7 @@ __all__ = [
     "RecurringPayment",
     "Refund",
     "RiskAssessment",
+    "ScheduledJob",
     "SpendingBudget",
     "TransactionHold",
     "TransactionLimit",

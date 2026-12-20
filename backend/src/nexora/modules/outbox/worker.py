@@ -16,7 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.config import get_settings
 from nexora.core.database import get_session_factory
 from nexora.core.enums import OutboxStatus
-from nexora.core.metrics import OUTBOX_PENDING_EVENTS, OUTBOX_POISON_EVENTS
+from nexora.core.metrics import (
+    OUTBOX_OLDEST_PENDING_AGE_SECONDS,
+    OUTBOX_PENDING_EVENTS,
+    OUTBOX_POISON_EVENTS,
+)
 from nexora.modules.notification.models import Notification
 from nexora.modules.notification.router import ws_hub
 from nexora.modules.outbox.models import OutboxEvent, ProcessedEvent
@@ -443,8 +447,20 @@ async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> d
                 select(func.count(OutboxEvent.id)).where(OutboxEvent.status == OutboxStatus.POISON.value)
             )
         ).scalar_one()
+        oldest_pending_created = (
+            await session.execute(
+                select(func.min(OutboxEvent.created_at)).where(
+                    OutboxEvent.status.in_(
+                        [OutboxStatus.PENDING.value, OutboxStatus.RETRYING.value, OutboxStatus.PROCESSING.value]
+                    )
+                )
+            )
+        ).scalar_one_or_none()
         OUTBOX_PENDING_EVENTS.set(int(pending_gauge))
         OUTBOX_POISON_EVENTS.set(int(poison_gauge))
+        OUTBOX_OLDEST_PENDING_AGE_SECONDS.set(
+            max(0.0, (fin_now - oldest_pending_created).total_seconds()) if oldest_pending_created else 0.0
+        )
         await session.commit()
 
     # Push live notifications only after PostgreSQL commit succeeds

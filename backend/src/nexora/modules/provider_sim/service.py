@@ -2,8 +2,10 @@ import json
 import secrets
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
+from pydantic import BaseModel, Field
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +23,9 @@ from nexora.core.exceptions import (
     ConflictError,
     NotFoundError,
     StateTransitionError,
+    ValidationError,
 )
+from nexora.core.metrics import WEBHOOK_EVENTS_TOTAL
 from nexora.core.money import format_minor
 from nexora.core.security import sign_webhook_payload, verify_webhook_signature
 from nexora.modules.ledger.models import LedgerTransaction
@@ -40,6 +44,18 @@ from nexora.modules.provider_sim.base import (
 )
 from nexora.modules.provider_sim.models import ProviderTransaction, WebhookEvent
 from nexora.modules.wallet.models import TransactionHold
+
+
+class WebhookPayloadSchema(BaseModel):
+    provider_event_id: str = Field(min_length=4, max_length=128)
+    provider_reference: str = Field(min_length=4, max_length=128)
+    event_type: Literal["FUNDING_SUCCEEDED", "FUNDING_FAILED", "WITHDRAWAL_SUCCEEDED", "WITHDRAWAL_FAILED"]
+    operation_type: Literal["FUNDING", "WITHDRAWAL"]
+    amount_minor: int = Field(gt=0, le=100_000_000_000_000)
+    currency: str = Field(min_length=3, max_length=3)
+    status: Literal["SUCCEEDED", "FAILED"]
+    provider_name: str = Field(default="NEXAPAY_SIM_GATEWAY", min_length=2, max_length=48)
+    failure_reason: str | None = Field(default=None, max_length=255)
 
 
 def generate_provider_ref(prefix: str = "PRV") -> str:
@@ -134,17 +150,23 @@ async def process_verified_provider_webhook(
     timestamp_header: str | None,
     signature_header: str | None,
 ) -> dict[str, Any]:
-    """Verify HMAC signature, deduplicate provider_event_id, and settle or release funds safely."""
+    """Verify HMAC signature, enforce strict payload schema, deduplicate provider_event_id, and settle safely."""
     verify_webhook_signature(raw_body, timestamp_header, signature_header)
-    payload = json.loads(raw_body.decode("utf-8"))
+    try:
+        raw_payload = json.loads(raw_body.decode("utf-8"))
+        validated = WebhookPayloadSchema.model_validate(raw_payload)
+    except (UnicodeDecodeError, json.JSONDecodeError, PydanticValidationError) as exc:
+        WEBHOOK_EVENTS_TOTAL.labels(status="REJECTED_SCHEMA", operation_type="UNKNOWN").inc()
+        raise ValidationError("INVALID_WEBHOOK_PAYLOAD", "Webhook payload failed strict schema validation.") from exc
 
-    provider_event_id = str(payload["provider_event_id"])
-    provider_reference = str(payload["provider_reference"])
-    event_type = str(payload["event_type"])
-    payload_op_type = str(payload.get("operation_type") or "").upper() or None
-    provider_name = str(payload.get("provider_name") or "NEXAPAY_SIM_GATEWAY")
-    reported_status = str(payload["status"]).upper()
-    failure_reason = payload.get("failure_reason")
+    payload = raw_payload
+    provider_event_id = validated.provider_event_id
+    provider_reference = validated.provider_reference
+    event_type = validated.event_type
+    payload_op_type = validated.operation_type
+    provider_name = validated.provider_name
+    reported_status = validated.status
+    failure_reason = validated.failure_reason
 
     now = datetime.now(UTC)
     wh_id = uuid.uuid4()
@@ -174,6 +196,7 @@ async def process_verified_provider_webhook(
         existing_wh = existing_wh_res.scalar_one_or_none()
         if existing_wh is not None:
             existing_wh.delivery_attempts += 1
+        WEBHOOK_EVENTS_TOTAL.labels(status="DUPLICATE_IGNORED", operation_type=payload_op_type or "UNKNOWN").inc()
         return {
             "status": "DUPLICATE_IGNORED",
             "provider_event_id": provider_event_id,
@@ -269,6 +292,7 @@ async def process_verified_provider_webhook(
     wh_row.processing_status = "PROCESSED"
     wh_row.processed_at = datetime.now(UTC)
     await session.flush()
+    WEBHOOK_EVENTS_TOTAL.labels(status="PROCESSED", operation_type=payload_op_type or "UNKNOWN").inc()
     return {
         "status": "PROCESSED",
         "provider_event_id": provider_event_id,

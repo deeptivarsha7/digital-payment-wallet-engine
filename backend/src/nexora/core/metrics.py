@@ -41,9 +41,36 @@ OUTBOX_POISON_EVENTS = Gauge(
     "Current count of dead-letter poison outbox events",
 )
 
+OUTBOX_OLDEST_PENDING_AGE_SECONDS = Gauge(
+    "nexora_outbox_oldest_pending_age_seconds",
+    "Age in seconds of the oldest pending or retrying outbox event",
+)
+
 RECON_OPEN_DISCREPANCIES = Gauge(
     "nexora_reconciliation_open_discrepancies",
     "Current count of unresolved reconciliation discrepancies",
+)
+
+RATE_LIMIT_REDIS_DEGRADED_TOTAL = Counter(
+    "nexora_rate_limit_redis_degraded_total",
+    "Redis rate-limiter fallback or fail-closed trigger events",
+    ["fail_closed"],
+)
+
+WS_CONNECTIONS_ACTIVE = Gauge(
+    "nexora_ws_connections_active",
+    "Current active notification WebSocket connections",
+)
+
+WS_NOTIFICATIONS_SENT_TOTAL = Counter(
+    "nexora_ws_notifications_sent_total",
+    "Live notifications pushed over WebSockets",
+)
+
+WEBHOOK_EVENTS_TOTAL = Counter(
+    "nexora_webhook_events_total",
+    "Provider webhook outcomes by processing status and operation type",
+    ["status", "operation_type"],
 )
 
 
