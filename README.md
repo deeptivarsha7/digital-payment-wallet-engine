@@ -145,7 +145,7 @@ All checks executed against real **PostgreSQL 18.4** (see full details in [Verif
 - **Ruff Lint**: `ruff check src tests alembic` -> **All checks passed!**
 - **Mypy Type Check**: `mypy --config-file pyproject.toml src` -> **Success: no issues found in 106 source files**
 - **Alembic Lifecycle**: `alembic upgrade head && alembic downgrade base && alembic upgrade head` (`0001` -> `0002` -> `0003` -> `0004` -> `0005` -> `0006`) -> **Passed** cleanly with least-privilege DB roles (`nexora_migrator`, `nexora_app`, `nexora_readonly`), `SYSTEM_FX_LIQUIDITY`, `beneficiaries`, `fx_quotes`, `fx_conversions`, posting batches, and immutable headers
-- **Backend Automated Test Suite (`pytest -c pyproject.toml tests -v --tb=short`)**: **44 / 44 passed in 55.36s** (`0` warnings, `0` skipped, `0` failures) on migration-initialized schema (`alembic upgrade head`)
+- **Backend Automated Test Suite (`pytest -c pyproject.toml tests -v --tb=short`)**: **45 / 45 passed in 114.53s** (`0` warnings, `0` skipped, `0` failures) on migration-initialized schema (`alembic upgrade head`)
   - `100` concurrent `₹100` withdrawals against `₹1,000` balance -> **10 succeeded (`201`), 90 rejected (`409`)**, final balance `₹0.00`
   - `10 INR -> USD` + `10 USD -> INR` simultaneous bidirectional FX swaps -> **20/20 succeeded, 0 deadlocks**, with dual-currency zero-sum conservation verified across `INR`, `USD`, and `JPY`
   - Daily spending limit boundary race (`5` simultaneous requests at limit) -> **1 succeeded (`201`), 4 blocked (`403`)**

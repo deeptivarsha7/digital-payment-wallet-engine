@@ -501,3 +501,111 @@ async def test_cashflow_portfolio_and_merchant_payment_link_lookup(client: Async
     assert cashflow.status_code == 200
     assert len(cashflow.json()["series"]) == 14
     assert cashflow.json()["total_inflow_minor"] >= 500_000
+
+
+@pytest.mark.asyncio
+async def test_non_empty_pre_0005_upgrade_to_0006_succeeds(prepare_database: None):
+    """Simulate upgrading a real populated 0002 database through 0003->0004->0005->0006 with existing ledger_entries."""
+    import os
+    import subprocess
+    import sys
+
+    import psycopg
+    from sqlalchemy.engine import make_url
+
+    from nexora.core.config import get_settings
+
+    settings = get_settings()
+    base_sync_url = make_url(settings.database_sync_url)
+    scratch_db = f"nexora_nonempty_{uuid.uuid4().hex[:10]}"
+    admin_conninfo = base_sync_url.set(database="postgres").render_as_string(hide_password=False).replace(
+        "postgresql+psycopg://", "postgresql://", 1
+    )
+    with psycopg.connect(admin_conninfo, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{scratch_db}"')
+
+    mig_sync_url = base_sync_url.set(database=scratch_db).render_as_string(hide_password=False)
+    mig_async_url = make_url(settings.database_url).set(database=scratch_db).render_as_string(hide_password=False)
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    env = os.environ.copy()
+    env["DATABASE_URL"] = mig_async_url
+    env["DATABASE_SYNC_URL"] = mig_sync_url
+    alembic_exe = os.path.join(os.path.dirname(sys.executable), "alembic.exe" if os.name == "nt" else "alembic")
+    alembic_cmd = [alembic_exe] if os.path.exists(alembic_exe) else [sys.executable, "-m", "alembic"]
+
+    try:
+        # 1. Start at historical revision 0002 (where trg_immutable_ledger_entries is already active)
+        subprocess.run([*alembic_cmd, "upgrade", "0002_hardening_invariants"], cwd=backend_dir, env=env, check=True)
+
+        # 2. Populate realistic pre-0005 ledger transaction + 2 ledger_entries
+        mig_conninfo = mig_sync_url.replace("postgresql+psycopg://", "postgresql://", 1)
+        with psycopg.connect(mig_conninfo) as conn:
+            uid = str(uuid.uuid4())
+            w_id = str(uuid.uuid4())
+            sys_aid = str(uuid.uuid4())
+            usr_aid = str(uuid.uuid4())
+            tx_id = str(uuid.uuid4())
+            now = datetime.now(UTC)
+
+            conn.execute(
+                "INSERT INTO users (id, email, phone, full_name, role, status, email_verified, phone_verified, failed_login_attempts, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, 'CUSTOMER', 'ACTIVE', true, true, 0, %s, %s)",
+                (uid, f"legacy_{uid[:6]}@nexora.dev", f"+9199{uid[:8]}", "Legacy User", now, now),
+            )
+            conn.execute(
+                "INSERT INTO wallets (id, wallet_reference, user_id, currency, label, is_default, status, created_at, updated_at) "
+                "VALUES (%s, %s, %s, 'INR', 'Primary', true, 'ACTIVE', %s, %s)",
+                (w_id, f"WLT-{uid[:8].upper()}", uid, now, now),
+            )
+            conn.execute(
+                "INSERT INTO ledger_accounts (id, account_code, wallet_id, account_type, accounting_category, normal_balance, currency, is_system, allow_negative, created_at) "
+                "VALUES (%s, %s, NULL, 'SYSTEM_EXTERNAL_FUNDING', 'ASSET', 'DEBIT', 'INR', true, true, %s)",
+                (sys_aid, f"SYSTEM_EXTERNAL_FUNDING:INR:S0:{sys_aid[:6]}", now),
+            )
+            conn.execute(
+                "INSERT INTO ledger_accounts (id, account_code, wallet_id, account_type, accounting_category, normal_balance, currency, is_system, allow_negative, created_at) "
+                "VALUES (%s, %s, %s, 'WALLET_AVAILABLE', 'LIABILITY', 'CREDIT', 'INR', false, false, %s)",
+                (usr_aid, f"WALLET_AVAILABLE:{w_id}", w_id, now),
+            )
+            conn.execute(
+                "INSERT INTO wallet_balances (account_id, wallet_id, currency, balance_minor, version, updated_at) VALUES (%s, NULL, 'INR', 50000, 1, %s)",
+                (sys_aid, now),
+            )
+            conn.execute(
+                "INSERT INTO wallet_balances (account_id, wallet_id, currency, balance_minor, version, updated_at) VALUES (%s, %s, 'INR', 50000, 1, %s)",
+                (usr_aid, w_id, now),
+            )
+            conn.execute(
+                "INSERT INTO ledger_transactions (id, reference, tx_type, status, currency, amount_minor, fee_minor, refunded_amount_minor, initiator_user_id, destination_wallet_id, category, metadata_json, created_at, updated_at, completed_at) "
+                "VALUES (%s, %s, 'FUNDING', 'SUCCEEDED', 'INR', 50000, 0, 0, %s, %s, 'FUNDING', '{}'::jsonb, %s, %s, %s)",
+                (tx_id, f"FUN-LEGACY-{tx_id[:6].upper()}", uid, w_id, now, now, now),
+            )
+            conn.execute(
+                "INSERT INTO ledger_entries (id, transaction_id, account_id, entry_type, amount_minor, currency, balance_after_minor, description, created_at) "
+                "VALUES (%s, %s, %s, 'DEBIT', 50000, 'INR', 50000, 'Legacy debit', %s)",
+                (str(uuid.uuid4()), tx_id, sys_aid, now),
+            )
+            conn.execute(
+                "INSERT INTO ledger_entries (id, transaction_id, account_id, entry_type, amount_minor, currency, balance_after_minor, description, created_at) "
+                "VALUES (%s, %s, %s, 'CREDIT', 50000, 'INR', 50000, 'Legacy credit', %s)",
+                (str(uuid.uuid4()), tx_id, usr_aid, now),
+            )
+            conn.commit()
+
+        # 3. Upgrade populated database all the way to head (0003->0004->0005->0006)
+        subprocess.run([*alembic_cmd, "upgrade", "head"], cwd=backend_dir, env=env, check=True)
+
+        # 4. Verify backfilled posting_batch_id & re-armed immutability trigger on ledger_entries
+        with psycopg.connect(mig_conninfo) as conn:
+            null_batches = conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE posting_batch_id IS NULL").fetchone()
+            assert null_batches is not None and null_batches[0] == 0
+            # Prove trigger trg_immutable_ledger_entries was cleanly re-enabled
+            with pytest.raises(psycopg.errors.RaiseException):
+                conn.execute("UPDATE ledger_entries SET amount_minor = 1")
+                conn.commit()
+    finally:
+        with psycopg.connect(admin_conninfo, autocommit=True) as conn:
+            conn.execute(
+                f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{scratch_db}' AND pid <> pg_backend_pid()"
+            )
+            conn.execute(f'DROP DATABASE IF EXISTS "{scratch_db}"')

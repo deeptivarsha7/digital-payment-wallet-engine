@@ -494,6 +494,16 @@ def upgrade() -> None:
             """
         )
     )
+    # Temporarily bypass immutable update guard strictly for schema backfill, then re-enable immediately
+    op.execute(
+        text(
+            "DO $$ BEGIN "
+            "IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_immutable_ledger_entries') THEN "
+            "ALTER TABLE ledger_entries DISABLE TRIGGER trg_immutable_ledger_entries; "
+            "END IF; "
+            "END $$;"
+        )
+    )
     op.execute(
         text(
             """
@@ -503,6 +513,15 @@ def upgrade() -> None:
             WHERE b.transaction_id = le.transaction_id
               AND le.posting_batch_id IS NULL
             """
+        )
+    )
+    op.execute(
+        text(
+            "DO $$ BEGIN "
+            "IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_immutable_ledger_entries') THEN "
+            "ALTER TABLE ledger_entries ENABLE TRIGGER trg_immutable_ledger_entries; "
+            "END IF; "
+            "END $$;"
         )
     )
     op.execute(text("ALTER TABLE ledger_entries ALTER COLUMN posting_batch_id SET NOT NULL"))
