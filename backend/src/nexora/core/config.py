@@ -23,8 +23,8 @@ class Settings(BaseSettings):
     # Database
     database_url: str = "postgresql+asyncpg://nexora:nexora_dev_pass@localhost:5432/nexora_wallet"
     database_sync_url: str = "postgresql+psycopg://nexora:nexora_dev_pass@localhost:5432/nexora_wallet"
-    db_pool_size: int = 20
-    db_max_overflow: int = 30
+    db_pool_size: int = 8
+    db_max_overflow: int = 7
     db_lock_timeout_ms: int = 3000
     db_statement_timeout_ms: int = 15000
     db_idle_in_transaction_timeout_ms: int = 10000
@@ -132,6 +132,8 @@ class Settings(BaseSettings):
         if self.is_non_dev:
             if self.debug:
                 raise ValueError("debug must be False outside development/test environments.")
+            if not self.redis_enabled:
+                raise ValueError("redis_enabled must be True outside development/test environments.")
             if self.enable_dev_otp_echo:
                 raise ValueError("enable_dev_otp_echo must be False outside development/test environments.")
             if self.enable_provider_simulator is True:

@@ -24,6 +24,22 @@ RUNTIME_ROLE_PRIVILEGE_STATEMENTS: list[str] = [
                 EXECUTE 'REVOKE DELETE, TRUNCATE ON TABLE ledger_transactions FROM nexora_app, PUBLIC';
                 EXECUTE 'GRANT SELECT, INSERT, UPDATE ON TABLE ledger_transactions TO nexora_app';
             END IF;
+            IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'wallet_balances') THEN
+                EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE wallet_balances FROM nexora_app, PUBLIC';
+                EXECUTE 'GRANT SELECT ON TABLE wallet_balances TO nexora_app';
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'fn_lock_and_read_wallet_balances') THEN
+                EXECUTE 'REVOKE ALL ON FUNCTION fn_lock_and_read_wallet_balances(UUID[]) FROM PUBLIC';
+                EXECUTE 'GRANT EXECUTE ON FUNCTION fn_lock_and_read_wallet_balances(UUID[]) TO nexora_app';
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'fn_init_wallet_balance_projection') THEN
+                EXECUTE 'REVOKE ALL ON FUNCTION fn_init_wallet_balance_projection(UUID, UUID, VARCHAR) FROM PUBLIC';
+                EXECUTE 'GRANT EXECUTE ON FUNCTION fn_init_wallet_balance_projection(UUID, UUID, VARCHAR) TO nexora_app';
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'fn_apply_wallet_balance_projection') THEN
+                EXECUTE 'REVOKE ALL ON FUNCTION fn_apply_wallet_balance_projection(UUID, BIGINT, BIGINT, TIMESTAMPTZ) FROM PUBLIC';
+                EXECUTE 'GRANT EXECUTE ON FUNCTION fn_apply_wallet_balance_projection(UUID, BIGINT, BIGINT, TIMESTAMPTZ) TO nexora_app';
+            END IF;
             IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'alembic_version') THEN
                 EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE alembic_version FROM nexora_app';
             END IF;

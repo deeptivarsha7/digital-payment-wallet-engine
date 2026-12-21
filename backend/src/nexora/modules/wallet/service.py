@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.config import get_settings
@@ -81,14 +81,9 @@ async def create_wallet_for_user(
         )
         session.add(acct)
         await session.flush()
-        session.add(
-            WalletBalance(
-                account_id=acct.id,
-                wallet_id=wallet.id,
-                currency=spec.code,
-                balance_minor=0,
-                version=1,
-            )
+        await session.execute(
+            text("SELECT fn_init_wallet_balance_projection(:account_id, :wallet_id, :currency)"),
+            {"account_id": acct.id, "wallet_id": wallet.id, "currency": spec.code},
         )
 
     # Scale sensible default limits relative to currency precision

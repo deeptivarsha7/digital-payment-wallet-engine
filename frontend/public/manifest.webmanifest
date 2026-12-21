@@ -1,7 +1,7 @@
 {
-  "name": "NexaPay — Digital Payment Wallet",
+  "name": "NexaPay — Installable Web Shell",
   "short_name": "NexaPay",
-  "description": "Double-entry digital wallet, P2P transfers, QR checkout, multi-currency vault, and financial ledger.",
+  "description": "NexaPay web application shell for double-entry wallets, P2P transfers, QR checkout, and ledger auditability (online-only financial mutations; no offline payment queueing).",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0B1324",

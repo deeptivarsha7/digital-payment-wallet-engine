@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +25,7 @@ from nexora.core.exceptions import (
     NotFoundError,
     StateTransitionError,
 )
+from nexora.core.logging import request_id_ctx
 from nexora.core.metrics import TRANSACTIONS_TOTAL
 from nexora.core.money import validate_currency, validate_positive_minor
 from nexora.modules.account.models import LedgerAccount, WalletBalance
@@ -123,18 +124,12 @@ async def ensure_system_accounts(
             res = await session.execute(select(LedgerAccount).where(LedgerAccount.account_code == code))
             acct = res.scalar_one()
 
-            bal_stmt = (
-                pg_insert(WalletBalance)
-                .values(
-                    account_id=acct.id,
-                    wallet_id=None,
-                    currency=curr,
-                    balance_minor=0,
-                    version=1,
-                )
-                .on_conflict_do_nothing(index_elements=["account_id"])
+            await session.execute(
+                text(
+                    "SELECT fn_init_wallet_balance_projection(:account_id, :wallet_id, :currency)"
+                ),
+                {"account_id": acct.id, "wallet_id": None, "currency": curr},
             )
-            await session.execute(bal_stmt)
         result[acct_type] = acct
 
     await session.flush()
@@ -166,14 +161,18 @@ def append_outbox_event(
     payload: dict[str, Any],
     partition_key: str | None = None,
 ) -> OutboxEvent:
-    """Insert an outbox event within the caller's ACID transaction."""
+    """Insert an outbox event within the caller's ACID transaction, propagating X-Request-ID."""
+    enriched_payload = dict(payload)
+    req_id = request_id_ctx.get("-")
+    if req_id and req_id != "-" and "request_id" not in enriched_payload:
+        enriched_payload["request_id"] = req_id
     ev = OutboxEvent(
         aggregate_type=aggregate_type,
         aggregate_id=aggregate_id,
         event_type=event_type,
         topic=topic,
         partition_key=partition_key or aggregate_id,
-        payload=payload,
+        payload=enriched_payload,
         status=OutboxStatus.PENDING.value,
         retry_count=0,
     )
@@ -333,15 +332,20 @@ async def post_double_entry_transaction(
     # Deterministic sorted lock ordering across all accounts prevents AB-BA deadlocks
     sorted_account_ids = sorted({leg.account_id for leg in legs}, key=lambda x: str(x))
 
-    locked_rows_res = await session.execute(
-        select(WalletBalance, LedgerAccount)
-        .join(LedgerAccount, LedgerAccount.id == WalletBalance.account_id)
-        .where(WalletBalance.account_id.in_(sorted_account_ids))
-        .order_by(WalletBalance.account_id.asc())
-        .with_for_update(of=WalletBalance)
-    )
-    locked_map: dict[uuid.UUID, tuple[WalletBalance, LedgerAccount]] = {
-        bal.account_id: (bal, acct) for bal, acct in locked_rows_res.all()
+    locked_wb_rows = (
+        await session.execute(
+            text("SELECT account_id, balance_minor, version FROM fn_lock_and_read_wallet_balances(:account_ids)"),
+            {"account_ids": sorted_account_ids},
+        )
+    ).all()
+    acct_rows = (
+        await session.execute(select(LedgerAccount).where(LedgerAccount.id.in_(sorted_account_ids)))
+    ).scalars().all()
+    acct_by_id = {a.id: a for a in acct_rows}
+    locked_map: dict[uuid.UUID, tuple[int, int, LedgerAccount]] = {
+        aid: (int(bal_minor), int(wb_version), acct_by_id[aid])
+        for aid, bal_minor, wb_version in locked_wb_rows
+        if aid in acct_by_id
     }
 
     if len(locked_map) != len(sorted_account_ids):
@@ -349,7 +353,7 @@ async def post_double_entry_transaction(
         raise LedgerInvariantError("Missing ledger accounts for posting.", details={"missing": missing})
 
     for acct_id in sorted_account_ids:
-        _, acct = locked_map[acct_id]
+        _, _, acct = locked_map[acct_id]
         if acct.currency != spec.code:
             raise LedgerInvariantError(
                 f"Currency mismatch on account {acct.account_code}: expected {spec.code}, got {acct.currency}"
@@ -363,7 +367,7 @@ async def post_double_entry_transaction(
         source_wallet_id=source_wallet_id,
         destination_wallet_id=destination_wallet_id,
         related_transaction_id=related_transaction_id,
-        leg_pairs=[(locked_map[leg.account_id][1], leg.entry_type, leg.amount_minor) for leg in legs],
+        leg_pairs=[(locked_map[leg.account_id][2], leg.entry_type, leg.amount_minor) for leg in legs],
         existing_transaction=existing_transaction,
     )
 
@@ -386,12 +390,12 @@ async def post_double_entry_transaction(
 
     # Calculate per-leg balance progression respecting each account's normal balance (DEBIT vs CREDIT)
     running_balance: dict[uuid.UUID, int] = {
-        aid: locked_map[aid][0].balance_minor for aid in sorted_account_ids
+        aid: locked_map[aid][0] for aid in sorted_account_ids
     }
     leg_after_balances: list[int] = []
     for leg in legs:
         cur = running_balance[leg.account_id]
-        _, leg_acct = locked_map[leg.account_id]
+        _, _, leg_acct = locked_map[leg.account_id]
         if leg_acct.normal_balance == NormalBalance.DEBIT.value:
             delta = leg.amount_minor if leg.entry_type == EntryType.DEBIT else -leg.amount_minor
         else:
@@ -401,11 +405,11 @@ async def post_double_entry_transaction(
         leg_after_balances.append(nxt)
 
     for aid, final_bal in running_balance.items():
-        bal_row, acct = locked_map[aid]
+        cur_bal, _, acct = locked_map[aid]
         if not acct.allow_negative and final_bal < 0:
             raise InsufficientFundsError(
-                available_minor=bal_row.balance_minor,
-                requested_minor=bal_row.balance_minor - final_bal,
+                available_minor=cur_bal,
+                requested_minor=cur_bal - final_bal,
                 currency=spec.code,
             )
 
@@ -489,11 +493,21 @@ async def post_double_entry_transaction(
             )
         )
 
+    await session.flush()
+
     for aid, final_bal in running_balance.items():
-        bal_row, _ = locked_map[aid]
-        bal_row.balance_minor = final_bal
-        bal_row.version += 1
-        bal_row.updated_at = now
+        _, cur_ver, _ = locked_map[aid]
+        await session.execute(
+            text(
+                "SELECT fn_apply_wallet_balance_projection(:account_id, :expected_version, :new_balance_minor, :updated_at)"
+            ),
+            {
+                "account_id": aid,
+                "expected_version": cur_ver,
+                "new_balance_minor": final_bal,
+                "updated_at": now,
+            },
+        )
 
     if outbox_spec is not None:
         payload = {

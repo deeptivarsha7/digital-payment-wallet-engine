@@ -770,6 +770,7 @@ export const RequestMoneyPage: React.FC = () => {
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [stepUpReasons, setStepUpReasons] = useState<string[]>([]);
   const [pendingAcceptId, setPendingAcceptId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -782,8 +783,10 @@ export const RequestMoneyPage: React.FC = () => {
 
   const createReq = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErr(null);
     setMsg(null);
+    setSubmitting(true);
     try {
       const minor = parseMajorToMinorStrict(amount, currency);
       if (mode === "split") {
@@ -816,6 +819,8 @@ export const RequestMoneyPage: React.FC = () => {
       load();
     } catch (e2) {
       setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Failed to send request.");
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -824,16 +829,26 @@ export const RequestMoneyPage: React.FC = () => {
     action: "accept" | "decline" | "cancel" | "remind",
     authOpts: { stepUpToken?: string; transactionPin?: string } = {}
   ) => {
+    if (submitting) return;
     setErr(null);
     setMsg(null);
+    setSubmitting(true);
     try {
+      const storageScope =
+        action === "accept"
+          ? `pay-req-accept:${id}`
+          : action === "decline"
+            ? `pay-req-decline:${id}`
+            : action === "cancel"
+              ? `pay-req-cancel:${id}`
+              : null;
       await apiRequest(`/payment-requests/${id}/${action}`, {
         method: "POST",
-        idempotencyKey: action === "accept" ? loadOrCreateIdempotencyKey(`pay-req-accept:${id}`) : undefined,
+        idempotencyKey: storageScope ? loadOrCreateIdempotencyKey(storageScope) : undefined,
         stepUpToken: authOpts.stepUpToken,
         transactionPin: authOpts.transactionPin,
       });
-      if (action === "accept") rotateIdempotencyKey(`pay-req-accept:${id}`);
+      if (storageScope) rotateIdempotencyKey(storageScope);
       setMsg(action === "remind" ? "Reminder sent cleanly." : `Payment request ${action}ed.`);
       load();
       await refreshAll();
@@ -845,6 +860,8 @@ export const RequestMoneyPage: React.FC = () => {
       } else {
         setErr(e2 instanceof ApiError ? e2.message : "Action failed.");
       }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -964,8 +981,8 @@ export const RequestMoneyPage: React.FC = () => {
               <label className="field-label">Description</label>
               <input className="input" value={description} onChange={(e) => setDescription(e.target.value)} />
             </div>
-            <button className="btn btn-primary" type="submit">
-              {mode === "split" ? "Send Split Requests" : "Send Request"}
+            <button className="btn btn-primary" type="submit" disabled={submitting}>
+              {submitting ? "Sending..." : mode === "split" ? "Send Split Requests" : "Send Request"}
             </button>
           </form>
         </div>
@@ -998,19 +1015,19 @@ export const RequestMoneyPage: React.FC = () => {
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         {isPayer ? (
                           <>
-                            <button className="btn btn-primary" style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "accept")}>
+                            <button className="btn btn-primary" disabled={submitting} style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "accept")}>
                               Accept &amp; Pay
                             </button>
-                            <button className="btn btn-danger" style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "decline")}>
+                            <button className="btn btn-danger" disabled={submitting} style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "decline")}>
                               Decline
                             </button>
                           </>
                         ) : (
                           <>
-                            <button className="btn btn-secondary" style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "remind")}>
+                            <button className="btn btn-secondary" disabled={submitting} style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "remind")}>
                               Remind
                             </button>
-                            <button className="btn btn-secondary" style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "cancel")}>
+                            <button className="btn btn-secondary" disabled={submitting} style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => void act(pr.id, "cancel")}>
                               Cancel
                             </button>
                           </>
@@ -1328,6 +1345,7 @@ export const MerchantsPage: React.FC = () => {
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [scanOpen, setScanOpen] = useState(false);
   const [stepUpReasons, setStepUpReasons] = useState<string[]>([]);
+  const [submittingPay, setSubmittingPay] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -1370,8 +1388,10 @@ export const MerchantsPage: React.FC = () => {
   const selectedPayerWallet = matchingWallets.find((w) => w.id === sourceWalletId) || matchingWallets[0];
 
   const payMerchant = async (authOpts: { stepUpToken?: string; transactionPin?: string } = {}) => {
+    if (submittingPay) return;
     setErr(null);
     setMsg(null);
+    setSubmittingPay(true);
     try {
       const body = linkRef.trim()
         ? {
@@ -1403,6 +1423,8 @@ export const MerchantsPage: React.FC = () => {
       } else {
         setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Merchant payment failed.");
       }
+    } finally {
+      setSubmittingPay(false);
     }
   };
 
@@ -1532,7 +1554,9 @@ export const MerchantsPage: React.FC = () => {
                 </div>
               </div>
             )}
-            <button className="btn btn-primary" type="submit" disabled={matchingWallets.length === 0}>Pay Merchant Now</button>
+            <button className="btn btn-primary" type="submit" disabled={matchingWallets.length === 0 || submittingPay}>
+              {submittingPay ? "Processing..." : "Pay Merchant Now"}
+            </button>
           </form>
         </div>
 

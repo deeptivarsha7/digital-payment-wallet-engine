@@ -222,7 +222,7 @@ async def test_bill_split_reminders_and_payment_method_defaults(
             "currency": "INR",
             "description": "Goa Villa Dinner",
         },
-        headers=_hdr(host),
+        headers={**_hdr(host), "Idempotency-Key": str(uuid.uuid4())},
     )
     assert split_resp.status_code == 201
     reqs = split_resp.json()["requests"]

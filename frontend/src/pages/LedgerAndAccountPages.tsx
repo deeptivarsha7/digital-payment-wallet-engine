@@ -5,8 +5,9 @@ import { AppLayout } from "../components/Layout";
 import { QrCodeBox } from "../components/QrCodeBox";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
-import { apiRequest, ApiError, downloadProtectedFile, newIdempotencyKey } from "../services/api";
+import { apiRequest, ApiError, downloadProtectedFile } from "../services/api";
 import { stepForCurrency } from "../utils/currency";
+import { loadOrCreateIdempotencyKey, rotateIdempotencyKey } from "../utils/idempotency";
 import type { ActiveSessionItem, TransactionDetail, TransactionItem } from "../types";
 
 export const TransactionsPage: React.FC = () => {
@@ -405,6 +406,7 @@ export const RefundsPage: React.FC = () => {
   const [txId, setTxId] = useState("");
   const [amount, setAmount] = useState("200");
   const [reason, setReason] = useState("Customer return");
+  const [submitting, setSubmitting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -431,20 +433,26 @@ export const RefundsPage: React.FC = () => {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErr(null);
     setMsg(null);
+    setSubmitting(true);
     try {
       const minor = parseMajorToMinorStrict(amount, refundCurrency);
+      const refundKey = loadOrCreateIdempotencyKey("refund-create");
       const res = await apiRequest<Record<string, unknown>>("/refunds", {
         method: "POST",
-        idempotencyKey: newIdempotencyKey(),
+        idempotencyKey: refundKey,
         body: { original_transaction_id: txId.trim(), amount_minor: minor, reason },
       });
+      rotateIdempotencyKey("refund-create");
       setMsg(`Refund ${String(res.refund_reference)} processed (${String(res.amount_formatted)}).`);
       load();
       await refreshAll();
     } catch (e2) {
       setErr(e2 instanceof ApiError || e2 instanceof Error ? e2.message : "Refund failed.");
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -489,7 +497,9 @@ export const RefundsPage: React.FC = () => {
               <label className="field-label">Reason</label>
               <input className="input" required value={reason} onChange={(e) => setReason(e.target.value)} />
             </div>
-            <button className="btn btn-primary" type="submit">Execute Refund</button>
+            <button className="btn btn-primary" type="submit" disabled={submitting}>
+              {submitting ? "Processing Refund..." : "Execute Refund"}
+            </button>
           </form>
         </div>
         <div className="card">

@@ -91,6 +91,7 @@ def test_settings_security_posture_validation():
         Settings(
             app_env="production",
             debug=False,
+            redis_enabled=True,
             enable_dev_otp_echo=False,
             jwt_secret_key="prod-signing-key-entropy-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
             provider_webhook_secret="prod-webhook-hmac-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
@@ -99,6 +100,7 @@ def test_settings_security_posture_validation():
     prod = Settings(
         app_env="production",
         debug=False,
+        redis_enabled=True,
         enable_dev_otp_echo=False,
         jwt_secret_key="prod-signing-key-entropy-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
         provider_webhook_secret="prod-webhook-hmac-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",

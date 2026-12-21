@@ -361,11 +361,164 @@ PG_INVARIANT_STATEMENTS: list[str] = [
     FOR EACH ROW
     EXECUTE FUNCTION fn_verify_wb_ownership();
     """,
+    """
+    CREATE OR REPLACE FUNCTION fn_protect_wallet_balances_projection()
+    RETURNS TRIGGER AS $$
+    BEGIN
+        IF current_setting('nexora.allow_projection_write', true) IS DISTINCT FROM '1' THEN
+            RAISE EXCEPTION 'wallet_balances projection can only be modified through the trusted ledger posting path';
+        END IF;
+        IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+        END IF;
+        RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
+    """,
+    "DROP TRIGGER IF EXISTS trg_protect_wallet_balances_projection ON wallet_balances;",
+    """
+    CREATE TRIGGER trg_protect_wallet_balances_projection
+    BEFORE INSERT OR UPDATE OR DELETE ON wallet_balances
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_protect_wallet_balances_projection();
+    """,
+    "DROP TRIGGER IF EXISTS trg_no_truncate_wallet_balances ON wallet_balances;",
+    """
+    CREATE TRIGGER trg_no_truncate_wallet_balances
+    BEFORE TRUNCATE ON wallet_balances
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_forbid_truncate();
+    """,
+    """
+    CREATE OR REPLACE FUNCTION fn_verify_wb_matches_ledger()
+    RETURNS TRIGGER AS $$
+    DECLARE
+        v_norm VARCHAR(16);
+        v_wb_bal BIGINT;
+        v_ledger_bal BIGINT;
+    BEGIN
+        SELECT normal_balance INTO v_norm
+        FROM ledger_accounts
+        WHERE id = NEW.account_id;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Ledger account % not found while verifying projection', NEW.account_id;
+        END IF;
+
+        SELECT balance_minor INTO v_wb_bal
+        FROM wallet_balances
+        WHERE account_id = NEW.account_id;
+
+        SELECT COALESCE(SUM(
+            CASE
+                WHEN entry_type = (CASE WHEN v_norm = 'DEBIT' THEN 'DEBIT' ELSE 'CREDIT' END) THEN amount_minor
+                ELSE -amount_minor
+            END
+        ), 0)
+        INTO v_ledger_bal
+        FROM ledger_entries
+        WHERE account_id = NEW.account_id;
+
+        IF v_wb_bal IS DISTINCT FROM v_ledger_bal THEN
+            RAISE EXCEPTION 'wallet_balances projection (%) for account % does not match ledger-derived balance (%)',
+                v_wb_bal, NEW.account_id, v_ledger_bal;
+        END IF;
+        RETURN NULL;
+    END;
+    $$ LANGUAGE plpgsql;
+    """,
+    "DROP TRIGGER IF EXISTS trg_verify_wb_matches_ledger ON wallet_balances;",
+    """
+    CREATE CONSTRAINT TRIGGER trg_verify_wb_matches_ledger
+    AFTER INSERT OR UPDATE ON wallet_balances
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_verify_wb_matches_ledger();
+    """,
+    "DROP FUNCTION IF EXISTS fn_lock_and_read_wallet_balances(UUID[]);",
+    """
+    CREATE OR REPLACE FUNCTION fn_lock_and_read_wallet_balances(
+        p_account_ids UUID[]
+    ) RETURNS TABLE(account_id UUID, balance_minor BIGINT, version BIGINT)
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $$
+    BEGIN
+        RETURN QUERY
+        SELECT wb.account_id, wb.balance_minor, wb.version
+        FROM wallet_balances wb
+        WHERE wb.account_id = ANY(p_account_ids)
+        ORDER BY wb.account_id ASC
+        FOR UPDATE;
+    END;
+    $$;
+    """,
+    """
+    CREATE OR REPLACE FUNCTION fn_init_wallet_balance_projection(
+        p_account_id UUID,
+        p_wallet_id UUID,
+        p_currency VARCHAR(3)
+    ) RETURNS VOID
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $$
+    BEGIN
+        PERFORM set_config('nexora.allow_projection_write', '1', true);
+        INSERT INTO wallet_balances (account_id, wallet_id, currency, balance_minor, version, updated_at)
+        VALUES (p_account_id, p_wallet_id, p_currency, 0, 1, NOW())
+        ON CONFLICT (account_id) DO NOTHING;
+    END;
+    $$;
+    """,
+    "DROP FUNCTION IF EXISTS fn_apply_wallet_balance_projection(UUID, INTEGER, BIGINT, TIMESTAMPTZ);",
+    "DROP FUNCTION IF EXISTS fn_apply_wallet_balance_projection(UUID, BIGINT, BIGINT, TIMESTAMPTZ);",
+    """
+    CREATE OR REPLACE FUNCTION fn_apply_wallet_balance_projection(
+        p_account_id UUID,
+        p_expected_version BIGINT,
+        p_new_balance_minor BIGINT,
+        p_updated_at TIMESTAMPTZ
+    ) RETURNS BIGINT
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $$
+    DECLARE
+        v_new_version BIGINT;
+    BEGIN
+        PERFORM set_config('nexora.allow_projection_write', '1', true);
+        UPDATE wallet_balances
+        SET balance_minor = p_new_balance_minor,
+            version = version + 1,
+            updated_at = COALESCE(p_updated_at, NOW())
+        WHERE account_id = p_account_id
+          AND version = p_expected_version
+        RETURNING version INTO v_new_version;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Optimistic version conflict or missing wallet_balances row for account % (expected version %)',
+                p_account_id, p_expected_version;
+        END IF;
+        RETURN v_new_version;
+    END;
+    $$;
+    """,
     "REVOKE UPDATE, DELETE, TRUNCATE ON ledger_entries, ledger_posting_batches, audit_logs FROM PUBLIC;",
     "REVOKE DELETE, TRUNCATE ON ledger_transactions FROM PUBLIC;",
+    "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON wallet_balances FROM PUBLIC;",
 ]
 
 PG_DROP_INVARIANT_STATEMENTS: list[str] = [
+    "DROP FUNCTION IF EXISTS fn_lock_and_read_wallet_balances(UUID[]);",
+    "DROP FUNCTION IF EXISTS fn_apply_wallet_balance_projection(UUID, BIGINT, BIGINT, TIMESTAMPTZ);",
+    "DROP FUNCTION IF EXISTS fn_init_wallet_balance_projection(UUID, UUID, VARCHAR);",
+    "DROP TRIGGER IF EXISTS trg_verify_wb_matches_ledger ON wallet_balances;",
+    "DROP FUNCTION IF EXISTS fn_verify_wb_matches_ledger();",
+    "DROP TRIGGER IF EXISTS trg_no_truncate_wallet_balances ON wallet_balances;",
+    "DROP TRIGGER IF EXISTS trg_protect_wallet_balances_projection ON wallet_balances;",
+    "DROP FUNCTION IF EXISTS fn_protect_wallet_balances_projection();",
     "DROP TRIGGER IF EXISTS trg_verify_wb_ownership ON wallet_balances;",
     "DROP FUNCTION IF EXISTS fn_verify_wb_ownership();",
     "DROP TRIGGER IF EXISTS trg_no_truncate_audit_logs ON audit_logs;",

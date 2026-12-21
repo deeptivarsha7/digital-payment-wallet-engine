@@ -80,15 +80,19 @@ def _ensure_local_postgres_running() -> subprocess.Popen | None:
             stderr=subprocess.STDOUT,
         )
 
-    for _ in range(100):
+    ready = False
+    for _ in range(400):
         rc = subprocess.run(
             [os.path.join(pg_bin, "pg_isready.exe"), "-h", "127.0.0.1", "-p", "55433", "-U", "nexora"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ).returncode
         if rc == 0:
+            ready = True
             break
-        time.sleep(0.15)
+        time.sleep(0.25)
+    if not ready:
+        raise RuntimeError("Local PostgreSQL test instance on port 55433 failed to become ready in time.")
 
     exists_rc = subprocess.run(
         [
@@ -158,7 +162,11 @@ async def clean_db(prepare_database: None) -> AsyncGenerator[None, None]:
             await session.execute(text("ALTER TABLE ledger_posting_batches DISABLE TRIGGER trg_no_truncate_posting_batches"))
             await session.execute(text("ALTER TABLE ledger_transactions DISABLE TRIGGER trg_no_truncate_ledger_transactions"))
             await session.execute(text("ALTER TABLE audit_logs DISABLE TRIGGER trg_no_truncate_audit_logs"))
+            await session.execute(text("ALTER TABLE wallet_balances DISABLE TRIGGER trg_protect_wallet_balances_projection"))
+            await session.execute(text("ALTER TABLE wallet_balances DISABLE TRIGGER trg_no_truncate_wallet_balances"))
             await session.execute(text(f"TRUNCATE TABLE {joined} RESTART IDENTITY CASCADE"))
+            await session.execute(text("ALTER TABLE wallet_balances ENABLE TRIGGER trg_no_truncate_wallet_balances"))
+            await session.execute(text("ALTER TABLE wallet_balances ENABLE TRIGGER trg_protect_wallet_balances_projection"))
             await session.execute(text("ALTER TABLE audit_logs ENABLE TRIGGER trg_no_truncate_audit_logs"))
             await session.execute(text("ALTER TABLE ledger_transactions ENABLE TRIGGER trg_no_truncate_ledger_transactions"))
             await session.execute(text("ALTER TABLE ledger_posting_batches ENABLE TRIGGER trg_no_truncate_posting_batches"))
@@ -177,8 +185,9 @@ async def clean_db(prepare_database: None) -> AsyncGenerator[None, None]:
 async def client(clean_db: None) -> AsyncGenerator[AsyncClient, None]:
     app = create_app()
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
-        yield ac
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            yield ac
 
 
 async def register_and_login(

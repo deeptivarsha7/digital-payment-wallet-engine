@@ -105,7 +105,7 @@ async def list_payment_requests(
 @router.post("", status_code=201)
 async def create_payment_request(
     body: CreatePaymentRequestBody,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
@@ -115,20 +115,18 @@ async def create_payment_request(
     if body.payer_id is None and body.payer_email is None and not body.payer_identifier:
         raise ValidationError("PAYER_REQUIRED", "Specify payer_id, payer_email, or payer_identifier.")
 
-    idem = None
-    if idempotency_key:
-        idem = await acquire_idempotency(
-            db,
-            user_id=auth.user.id,
-            operation="PAYMENT_REQUEST_CREATE",
-            idempotency_key=idempotency_key,
-            payload=body.model_dump(mode="json"),
+    idem = await acquire_idempotency(
+        db,
+        user_id=auth.user.id,
+        operation="PAYMENT_REQUEST_CREATE",
+        idempotency_key=idempotency_key,
+        payload=body.model_dump(mode="json"),
+    )
+    if not idem.is_new and idem.replay_body is not None:
+        return JSONResponse(
+            status_code=idem.replay_status_code or 200,
+            content={**idem.replay_body, "idempotent_replay": True},
         )
-        if not idem.is_new and idem.replay_body is not None:
-            return JSONResponse(
-                status_code=idem.replay_status_code or 200,
-                content={**idem.replay_body, "idempotent_replay": True},
-            )
 
     payer = await resolve_user_by_identifier(
         db,
@@ -178,14 +176,13 @@ async def create_payment_request(
         },
     )
     resp = _serialize_pr(pr, {auth.user.id: auth.user, payer.id: payer})
-    if idem is not None:
-        await complete_idempotency(
-            db,
-            record_id=idem.record.id,
-            resource_id=pr.id,
-            status_code=201,
-            response_body=resp,
-        )
+    await complete_idempotency(
+        db,
+        record_id=idem.record.id,
+        resource_id=pr.id,
+        status_code=201,
+        response_body=resp,
+    )
     await db.commit()
     return JSONResponse(status_code=201, content=resp)
 
@@ -193,26 +190,24 @@ async def create_payment_request(
 @router.post("/split", status_code=201)
 async def create_bill_split(
     body: CreateBillSplitBody,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
     """Split a shared bill equally or by custom shares across multiple NexaPay friends."""
     spec = validate_currency(body.currency)
-    idem = None
-    if idempotency_key:
-        idem = await acquire_idempotency(
-            db,
-            user_id=auth.user.id,
-            operation="BILL_SPLIT_CREATE",
-            idempotency_key=idempotency_key,
-            payload=body.model_dump(mode="json"),
+    idem = await acquire_idempotency(
+        db,
+        user_id=auth.user.id,
+        operation="BILL_SPLIT_CREATE",
+        idempotency_key=idempotency_key,
+        payload=body.model_dump(mode="json"),
+    )
+    if not idem.is_new and idem.replay_body is not None:
+        return JSONResponse(
+            status_code=idem.replay_status_code or 200,
+            content={**idem.replay_body, "idempotent_replay": True},
         )
-        if not idem.is_new and idem.replay_body is not None:
-            return JSONResponse(
-                status_code=idem.replay_status_code or 200,
-                content={**idem.replay_body, "idempotent_replay": True},
-            )
     requester_wallet = await ensure_user_wallet_for_currency(db, user_id=auth.user.id, currency=spec.code)
     now = datetime.now(UTC)
     split_group_id = uuid.uuid4()
@@ -291,14 +286,13 @@ async def create_bill_split(
         "currency": spec.code,
         "requests": [_serialize_pr(r, users_map) for r in created_requests],
     }
-    if idem is not None:
-        await complete_idempotency(
-            db,
-            record_id=idem.record.id,
-            resource_id=split_group_id,
-            status_code=201,
-            response_body=split_resp,
-        )
+    await complete_idempotency(
+        db,
+        record_id=idem.record.id,
+        resource_id=split_group_id,
+        status_code=201,
+        response_body=split_resp,
+    )
     await db.commit()
     return JSONResponse(status_code=201, content=split_resp)
 
@@ -306,11 +300,11 @@ async def create_bill_split(
 @router.post("/{request_id}/accept")
 async def accept_payment_request(
     request_id: uuid.UUID,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
     auth: AuthContext = Depends(require_payment_pin_if_enabled),
     db: AsyncSession = Depends(get_db),
 ):
-    key = idempotency_key or f"payreq-accept-{request_id}"
+    key = idempotency_key
     http_idem = await acquire_idempotency(
         db,
         user_id=auth.user.id,
@@ -372,9 +366,25 @@ async def accept_payment_request(
 @router.post("/{request_id}/decline")
 async def decline_payment_request(
     request_id: uuid.UUID,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    idem = None
+    if idempotency_key:
+        idem = await acquire_idempotency(
+            db,
+            user_id=auth.user.id,
+            operation="PAYMENT_REQUEST_DECLINE",
+            idempotency_key=idempotency_key,
+            payload={"request_id": str(request_id)},
+        )
+        if not idem.is_new and idem.replay_body is not None:
+            await db.commit()
+            return JSONResponse(
+                status_code=idem.replay_status_code or 200,
+                content={**idem.replay_body, "idempotent_replay": True},
+            )
     pr = (
         await db.execute(select(PaymentRequest).where(PaymentRequest.id == request_id).with_for_update())
     ).scalar_one_or_none()
@@ -393,16 +403,41 @@ async def decline_payment_request(
     )
     if (upd.rowcount or 0) == 0:
         raise ConflictError("INVALID_REQUEST_STATE", f"Cannot decline request in status '{pr.status}'.")
+    resp = {"payment_request_id": str(pr.id), "status": PaymentRequestStatus.DECLINED.value}
+    if idem is not None:
+        await complete_idempotency(
+            db,
+            record_id=idem.record.id,
+            resource_id=pr.id,
+            status_code=200,
+            response_body=resp,
+        )
     await db.commit()
-    return {"payment_request_id": str(pr.id), "status": PaymentRequestStatus.DECLINED.value}
+    return JSONResponse(status_code=200, content=resp)
 
 
 @router.post("/{request_id}/cancel")
 async def cancel_payment_request(
     request_id: uuid.UUID,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    idem = None
+    if idempotency_key:
+        idem = await acquire_idempotency(
+            db,
+            user_id=auth.user.id,
+            operation="PAYMENT_REQUEST_CANCEL",
+            idempotency_key=idempotency_key,
+            payload={"request_id": str(request_id)},
+        )
+        if not idem.is_new and idem.replay_body is not None:
+            await db.commit()
+            return JSONResponse(
+                status_code=idem.replay_status_code or 200,
+                content={**idem.replay_body, "idempotent_replay": True},
+            )
     pr = (
         await db.execute(select(PaymentRequest).where(PaymentRequest.id == request_id).with_for_update())
     ).scalar_one_or_none()
@@ -421,8 +456,17 @@ async def cancel_payment_request(
     )
     if (upd.rowcount or 0) == 0:
         raise ConflictError("INVALID_REQUEST_STATE", f"Cannot cancel request in status '{pr.status}'.")
+    resp = {"payment_request_id": str(pr.id), "status": PaymentRequestStatus.CANCELLED.value}
+    if idem is not None:
+        await complete_idempotency(
+            db,
+            record_id=idem.record.id,
+            resource_id=pr.id,
+            status_code=200,
+            response_body=resp,
+        )
     await db.commit()
-    return {"payment_request_id": str(pr.id), "status": PaymentRequestStatus.CANCELLED.value}
+    return JSONResponse(status_code=200, content=resp)
 
 
 @router.post("/{request_id}/remind")

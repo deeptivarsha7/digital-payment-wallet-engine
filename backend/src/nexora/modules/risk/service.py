@@ -226,15 +226,27 @@ async def evaluate_outgoing_risk(
             )
         )
         burst_count = int(recent_1m_res.scalar_one())
-        if operation == "TRANSFER" and burst_count >= 50:
-            reason_codes.append("RAPID_TRANSFER_VELOCITY_EXTREME")
-            score = max(score, 95)
-            decision = RiskDecision.REJECT
-        elif operation == "TRANSFER" and burst_count >= 25:
-            reason_codes.append("RAPID_TRANSFER_VELOCITY")
-            score = max(score, 75)
-            if decision != RiskDecision.REJECT:
-                decision = RiskDecision.REVIEW
+        if operation in (
+            "TRANSFER",
+            "PAYMENT_REQUEST_ACCEPT",
+            "WITHDRAWAL",
+            "MERCHANT_PAYMENT",
+            "MERCHANT_SETTLEMENT",
+            "FX_SELL",
+        ):
+            if burst_count >= 50:
+                reason_codes.append(
+                    "RAPID_TRANSFER_VELOCITY_EXTREME" if operation == "TRANSFER" else "RAPID_OUTGOING_VELOCITY_EXTREME"
+                )
+                score = max(score, 95)
+                decision = RiskDecision.REJECT
+            elif burst_count >= 25:
+                reason_codes.append(
+                    "RAPID_TRANSFER_VELOCITY" if operation == "TRANSFER" else "RAPID_OUTGOING_VELOCITY"
+                )
+                score = max(score, 75)
+                if decision != RiskDecision.REJECT:
+                    decision = RiskDecision.REVIEW
 
     # Rule 5: Repeated failed/rejected attempts in past 15 minutes
     if decision not in (RiskDecision.REJECT, RiskDecision.REVIEW):

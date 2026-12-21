@@ -115,7 +115,7 @@ async def test_payment_requests_disputes_and_recurring_payments(client: AsyncCli
     # B requests ₹500 from A -> A accepts
     pr = await client.post(
         "/api/v1/payment-requests",
-        headers={"Authorization": f"Bearer {ub['access_token']}"},
+        headers={"Authorization": f"Bearer {ub['access_token']}", "Idempotency-Key": str(uuid.uuid4())},
         json={"payer_email": "flow.a@nexora.dev", "amount_minor": 50_000, "currency": "INR", "description": "Lunch"},
     )
     assert pr.status_code == 201
@@ -123,7 +123,7 @@ async def test_payment_requests_disputes_and_recurring_payments(client: AsyncCli
 
     acc = await client.post(
         f"/api/v1/payment-requests/{pr_id}/accept",
-        headers={"Authorization": f"Bearer {ua['access_token']}"},
+        headers={"Authorization": f"Bearer {ua['access_token']}", "Idempotency-Key": str(uuid.uuid4())},
     )
     assert acc.status_code == 200 and acc.json()["status"] == "ACCEPTED"
     tx_id = acc.json()["transfer"]["transaction_id"]

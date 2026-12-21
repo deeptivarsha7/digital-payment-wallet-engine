@@ -181,6 +181,9 @@ async def test_posting_template_and_db_trigger_reject_header_leg_mismatch(client
     # 2. Direct SQL bypassing app service is still blocked by fn_verify_balanced_ledger_tx trigger
     async with factory() as db:
         sys_accts = await ensure_system_accounts(db, "INR")
+        await db.commit()
+    async with factory() as db:
+        sys_accts = await ensure_system_accounts(db, "INR")
         ext_fund = next(iter(sys_accts.values()))
         acct_avail, _ = await get_wallet_accounts(db, w_id)
         tx = LedgerTransaction(
@@ -262,8 +265,19 @@ async def test_wallet_balance_ownership_trigger_blocks_mismatch(client: AsyncCli
             balance_minor=0,
         )
         db.add(bad_wb)
-        with pytest.raises(DBAPIError, match="does not match ledger_accounts"):
+        with pytest.raises(DBAPIError, match="trusted ledger posting path"):
             await db.flush()
+        await db.rollback()
+
+    async with factory() as db:
+        acct2 = (
+            await db.execute(select(LedgerAccount).where(LedgerAccount.wallet_id == w2_id).limit(1))
+        ).scalar_one()
+        with pytest.raises(DBAPIError, match="does not match ledger_accounts"):
+            await db.execute(
+                text("SELECT fn_init_wallet_balance_projection(:aid, :wid, :cu)"),
+                {"aid": acct2.id, "wid": w1_id, "cu": "INR"},
+            )
         await db.rollback()
 
 
