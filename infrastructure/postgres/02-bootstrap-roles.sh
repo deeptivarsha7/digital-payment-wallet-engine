@@ -16,29 +16,24 @@ ALTER ROLE nexora_app WITH LOGIN PASSWORD :'app_pass';
 ALTER ROLE nexora_readonly WITH LOGIN PASSWORD :'ro_pass';
 
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT nexora_migrator TO CURRENT_USER;
+ALTER SCHEMA public OWNER TO nexora_migrator;
 GRANT ALL ON SCHEMA public TO CURRENT_USER, nexora_migrator;
 GRANT USAGE ON SCHEMA public TO nexora_app, nexora_readonly;
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC, nexora_app, nexora_readonly;
-
--- Allow nexora_app / nexora_readonly to connect
 EOSQL
 
 psql -v ON_ERROR_STOP=1 --username "$ADMIN_USER" --dbname "$DB_NAME" <<EOSQL
 GRANT CONNECT ON DATABASE "${DB_NAME}" TO nexora_migrator, nexora_app, nexora_readonly;
 
--- Default privileges for tables/sequences created by the admin/migrator user
 ALTER DEFAULT PRIVILEGES FOR ROLE "${ADMIN_USER}" IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO nexora_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE "${ADMIN_USER}" IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO nexora_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE "${ADMIN_USER}" IN SCHEMA public
-  GRANT SELECT ON TABLES TO nexora_readonly;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE nexora_migrator IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO nexora_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE nexora_migrator IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO nexora_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE nexora_migrator IN SCHEMA public
-  GRANT SELECT ON TABLES TO nexora_readonly;
 EOSQL

@@ -463,6 +463,45 @@ async def run_reconciliation(
     }
 
 
+def _validate_provider_evidence(
+    itx: LedgerTransaction,
+    ptx: ProviderTransaction | None,
+) -> tuple[str, str] | None:
+    """
+    Shared evidence verification for BOTH automatic UNKNOWN recovery and manual dispute/recon RECOVER.
+    Returns None when provider evidence is terminal and matches internal transaction identity & amount,
+    or (error_code, error_message) otherwise.
+    """
+    if ptx is None:
+        return ("RECOVERY_RECORDS_MISSING", "Provider transaction record is missing.")
+    if ptx.status not in ("SUCCEEDED", "FAILED"):
+        return (
+            "PROVIDER_STATUS_NOT_FINAL",
+            f"Provider status is '{ptx.status}'; wait for terminal provider evidence before recovery.",
+        )
+    if ptx.operation_type != itx.tx_type:
+        return (
+            "PROVIDER_OPERATION_MISMATCH",
+            f"Provider operation '{ptx.operation_type}' does not match internal tx type '{itx.tx_type}'.",
+        )
+    if itx.external_reference and ptx.provider_reference != itx.external_reference:
+        return (
+            "PROVIDER_REFERENCE_MISMATCH",
+            "Provider reference does not match internal transaction external_reference.",
+        )
+    if ptx.internal_transaction_id is not None and ptx.internal_transaction_id != itx.id:
+        return (
+            "PROVIDER_TX_IDENTITY_MISMATCH",
+            "Provider record belongs to a different internal transaction ID.",
+        )
+    if ptx.amount_minor != itx.amount_minor or ptx.currency != itx.currency:
+        return (
+            "AMOUNT_MISMATCH_REQUIRES_MANUAL_REVIEW",
+            "Cannot auto-recover when provider and internal amounts or currencies differ.",
+        )
+    return None
+
+
 async def recover_stuck_unknown_transactions(
     session: AsyncSession,
     *,
@@ -504,15 +543,7 @@ async def recover_stuck_unknown_transactions(
     still_pending = 0
     for tx in stuck_txs:
         ptx = ptx_map.get(tx.external_reference or "")
-        if ptx is None or ptx.status not in ("SUCCEEDED", "FAILED"):
-            still_pending += 1
-            continue
-        if (
-            ptx.operation_type != tx.tx_type
-            or (ptx.internal_transaction_id is not None and ptx.internal_transaction_id != tx.id)
-            or ptx.amount_minor != tx.amount_minor
-            or ptx.currency != tx.currency
-        ):
+        if _validate_provider_evidence(tx, ptx) is not None or ptx is None:
             still_pending += 1
             continue
         if tx.tx_type == TransactionType.FUNDING.value:
@@ -603,16 +634,10 @@ async def resolve_discrepancy(
 
         if ptx is None or itx is None:
             raise NotFoundError("RECOVERY_RECORDS_MISSING", "Provider or internal record missing.")
-        if ptx.amount_minor != itx.amount_minor or ptx.currency != itx.currency:
-            raise ConflictError(
-                "AMOUNT_MISMATCH_REQUIRES_MANUAL_REVIEW",
-                "Cannot auto-recover when provider and internal amounts differ.",
-            )
-        if ptx.status not in ("SUCCEEDED", "FAILED"):
-            raise ConflictError(
-                "PROVIDER_STATUS_NOT_FINAL",
-                f"Provider status is '{ptx.status}'; wait for terminal provider evidence before recovery.",
-            )
+        err_evidence = _validate_provider_evidence(itx, ptx)
+        if err_evidence is not None:
+            err_code, err_msg = err_evidence
+            raise ConflictError(err_code, err_msg)
 
         if itx.tx_type == TransactionType.FUNDING.value:
             await apply_provider_funding_settlement(

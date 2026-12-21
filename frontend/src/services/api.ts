@@ -53,31 +53,40 @@ export function clearSessionState(): void {
 
 let refreshPromise: Promise<string | null> | null = null;
 
-export async function attemptTokenRefresh(): Promise<string | null> {
-  if (refreshPromise) return refreshPromise;
+async function executeRefreshCall(): Promise<string | null> {
   const csrf = getCookieValue(CSRF_COOKIE_NAME);
   if (!csrf) return null;
+  try {
+    const resp = await fetch(`${API_BASE}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrf,
+      },
+      body: JSON.stringify({}),
+    });
+    if (!resp.ok) {
+      clearSessionState();
+      return null;
+    }
+    const data = await resp.json();
+    setAccessToken(data.access_token as string);
+    return data.access_token as string;
+  } catch {
+    return null;
+  }
+}
+
+export async function attemptTokenRefresh(): Promise<string | null> {
+  if (refreshPromise) return refreshPromise;
 
   refreshPromise = (async () => {
     try {
-      const resp = await fetch(`${API_BASE}/auth/refresh`, {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf,
-        },
-        body: JSON.stringify({}),
-      });
-      if (!resp.ok) {
-        clearSessionState();
-        return null;
+      if (typeof navigator !== "undefined" && navigator.locks?.request) {
+        return await navigator.locks.request("nexora-auth-refresh", () => executeRefreshCall());
       }
-      const data = await resp.json();
-      setAccessToken(data.access_token as string);
-      return data.access_token as string;
-    } catch {
-      return null;
+      return await executeRefreshCall();
     } finally {
       refreshPromise = null;
     }

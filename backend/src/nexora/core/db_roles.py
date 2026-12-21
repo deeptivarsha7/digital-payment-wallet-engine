@@ -32,6 +32,15 @@ RUNTIME_ROLE_PRIVILEGE_STATEMENTS: list[str] = [
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nexora_readonly') THEN
             EXECUTE 'GRANT USAGE ON SCHEMA public TO nexora_readonly';
             EXECUTE 'GRANT SELECT ON ALL TABLES IN SCHEMA public TO nexora_readonly';
+            -- Restrict credential & session secrets so reporting roles cannot read hashes/OTP/MFA secrets
+            IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'user_credentials') THEN
+                EXECUTE 'REVOKE SELECT ON TABLE user_credentials FROM nexora_readonly, PUBLIC';
+                EXECUTE 'GRANT SELECT (user_id, mfa_enabled, require_pin_on_payments, otp_failed_attempts, pin_failed_attempts, pin_locked_until, updated_at) ON TABLE user_credentials TO nexora_readonly';
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'user_sessions') THEN
+                EXECUTE 'REVOKE SELECT ON TABLE user_sessions FROM nexora_readonly, PUBLIC';
+                EXECUTE 'GRANT SELECT (id, user_id, token_family_id, device_name, ip_address, is_revoked, revoked_reason, expires_at, last_seen_at, created_at) ON TABLE user_sessions TO nexora_readonly';
+            END IF;
         END IF;
     END $$;
     """,

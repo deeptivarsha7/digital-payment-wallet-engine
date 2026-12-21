@@ -5,7 +5,8 @@ import { AppLayout } from "../components/Layout";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { StepUpModal } from "../components/StepUpModal";
 import { useAuth } from "../context/AuthContext";
-import { apiRequest, ApiError, newIdempotencyKey } from "../services/api";
+import { apiRequest, ApiError } from "../services/api";
+import { loadOrCreateIdempotencyKey, rotateIdempotencyKey } from "../utils/idempotency";
 import type { FxConversionHistoryItem, FxQuoteResponse, FxRateBoardItem } from "../types";
 
 export const FxExchangePage: React.FC = () => {
@@ -17,7 +18,7 @@ export const FxExchangePage: React.FC = () => {
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [rates, setRates] = useState<FxRateBoardItem[]>([]);
   const [history, setHistory] = useState<FxConversionHistoryItem[]>([]);
-  const [idemKey, setIdemKey] = useState(newIdempotencyKey);
+  const [idemKey, setIdemKey] = useState(() => loadOrCreateIdempotencyKey("fx-convert"));
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [stepUpReasons, setStepUpReasons] = useState<string[]>([]);
@@ -79,8 +80,8 @@ export const FxExchangePage: React.FC = () => {
   };
 
   useEffect(() => {
+    setQuote(null);
     if (!srcWallet || !dstWallet || !amount.trim()) {
-      setQuote(null);
       return;
     }
     const t = window.setTimeout(() => {
@@ -96,6 +97,12 @@ export const FxExchangePage: React.FC = () => {
     setLoading(true);
     try {
       const minor = parseMajorToMinorStrict(amount, srcWallet.currency);
+      const quoteMatches =
+        quote !== null &&
+        secondsLeft > 5 &&
+        quote.gross_source_minor === minor &&
+        quote.source_currency === srcWallet.currency &&
+        quote.target_currency === dstWallet.currency;
       const res = await apiRequest<Record<string, unknown>>("/fx/convert", {
         method: "POST",
         idempotencyKey: idemKey,
@@ -105,11 +112,11 @@ export const FxExchangePage: React.FC = () => {
           source_wallet_id: srcWallet.id,
           destination_wallet_id: dstWallet.id,
           gross_source_minor: minor,
-          quote_id: quote && secondsLeft > 5 ? quote.id : undefined,
+          quote_id: quoteMatches ? quote.id : undefined,
         },
       });
       setResult(res);
-      setIdemKey(newIdempotencyKey());
+      setIdemKey(rotateIdempotencyKey("fx-convert"));
       setMsg(
         `Converted ${String(res.gross_source_formatted)} to ${String(res.target_amount_formatted)} (${String(res.conversion_reference)}).`
       );
@@ -315,7 +322,7 @@ export const FxExchangePage: React.FC = () => {
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
           <div className="card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-              <h3 style={{ margin: 0 }}>Live Reference Rates (Base: {srcWallet?.currency || "INR"})</h3>
+              <h3 style={{ margin: 0 }}>Simulated Reference Rates (Base: {srcWallet?.currency || "INR"})</h3>
               <span className="badge badge-info">
                 <ShieldCheck size={12} /> 0-Float Decimal Precision
               </span>

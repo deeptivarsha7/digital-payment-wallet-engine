@@ -1,6 +1,7 @@
 import secrets
 import uuid
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
@@ -31,9 +32,10 @@ from nexora.modules.provider_sim.jobs import enqueue_scheduled_job
 from nexora.modules.provider_sim.service import (
     build_signed_webhook,
     generate_provider_ref,
+    get_provider_adapter,
     process_verified_provider_webhook,
-    register_provider_operation,
 )
+from nexora.modules.user.models import User
 from nexora.modules.wallet.service import get_default_wallet_for_user, get_owned_wallet
 
 router = APIRouter(prefix="/funding", tags=["Funding & Payment Methods"])
@@ -74,6 +76,11 @@ async def list_payment_methods(
                 "label": pm.label,
                 "masked_identifier": pm.masked_identifier,
                 "is_verified": pm.is_verified,
+                "verification_status": (
+                    "SIMULATED"
+                    if pm.provider_token.startswith("tok_sim_")
+                    else ("VERIFIED" if pm.is_verified else "UNVERIFIED")
+                ),
                 "is_default": pm.is_default,
                 "created_at": pm.created_at.isoformat(),
             }
@@ -101,13 +108,18 @@ async def add_payment_method(
         )
         await db.flush()
 
+    sim_enabled = get_settings().is_provider_simulator_enabled
     pm = PaymentMethod(
         user_id=auth.user.id,
         method_type=body.method_type.value,
         label=body.label.strip(),
         masked_identifier=body.masked_identifier.strip(),
-        provider_token=f"tok_sim_{secrets.token_hex(12)}",
-        is_verified=True,
+        provider_token=(
+            f"tok_sim_{secrets.token_hex(12)}"
+            if sim_enabled
+            else f"pending_manual_{secrets.token_hex(8)}"
+        ),
+        is_verified=sim_enabled,
         is_default=should_be_default,
     )
     db.add(pm)
@@ -118,6 +130,7 @@ async def add_payment_method(
         "label": pm.label,
         "masked_identifier": pm.masked_identifier,
         "is_verified": pm.is_verified,
+        "verification_status": "SIMULATED" if sim_enabled else "UNVERIFIED",
         "is_default": pm.is_default,
         "created_at": pm.created_at.isoformat(),
     }
@@ -182,11 +195,17 @@ async def initiate_funding(
     validate_positive_minor(body.amount_minor)
 
     sim_enabled = settings.is_provider_simulator_enabled
-    if not sim_enabled and body.sim_mode != ProviderSimMode.SUCCESS:
-        raise AuthorizationError(
-            "PROVIDER_SIMULATOR_DISABLED",
-            "Client-chosen simulation modes are disabled in production environments.",
-        )
+    if not sim_enabled:
+        if not settings.live_provider_configured:
+            raise AuthorizationError(
+                "LIVE_PROVIDER_NOT_CONFIGURED",
+                "Live payment rail is not configured in this deployment; enable simulator in development or configure a certified provider adapter.",
+            )
+        if body.sim_mode != ProviderSimMode.SUCCESS:
+            raise AuthorizationError(
+                "PROVIDER_SIMULATOR_DISABLED",
+                "Client-chosen simulation modes are disabled in production environments.",
+            )
 
     if body.amount_minor > settings.max_funding_per_tx_minor:
         raise ValidationError(
@@ -194,13 +213,44 @@ async def initiate_funding(
             f"Single funding request exceeds maximum permitted limit ({format_minor(settings.max_funding_per_tx_minor, spec.code)}).",
         )
 
+    idem = await acquire_idempotency(
+        db,
+        user_id=auth.user.id,
+        operation="WALLET_FUNDING",
+        idempotency_key=idempotency_key,
+        payload=body.model_dump(mode="json"),
+    )
+    if not idem.is_new and idem.replay_body is not None:
+        return JSONResponse(
+            status_code=idem.replay_status_code or 200,
+            content={**idem.replay_body, "idempotent_replay": True},
+        )
+
+    if body.wallet_id:
+        wallet = await get_owned_wallet(db, wallet_id=body.wallet_id, user_id=auth.user.id)
+        if wallet.currency != spec.code:
+            raise ValidationError(
+                "WALLET_CURRENCY_MISMATCH",
+                f"Destination wallet currency {wallet.currency} does not match funding currency {spec.code}.",
+            )
+    else:
+        wallet = await get_default_wallet_for_user(db, user_id=auth.user.id, currency=spec.code)
+
+    if wallet.status in (WalletStatus.SUSPENDED.value, WalletStatus.CLOSED.value):
+        raise ConflictError("WALLET_UNAVAILABLE", f"Cannot fund wallet in status {wallet.status}.")
+
+    # Lock user row (FOR NO KEY UPDATE) before reading daily KYC funding total so concurrent
+    # funding requests serialize without blocking unrelated child FK inserts
+    await db.execute(select(User.id).where(User.id == auth.user.id).with_for_update(key_share=True))
+
     scale = 10**spec.minor_unit_digits
     kyc_daily_funding_cap = {
         KycTier.BASIC.value: 250_000 * scale,
         KycTier.VERIFIED.value: 1_000_000 * scale,
         KycTier.FULL.value: 5_000_000 * scale,
     }.get(auth.user.kyc_tier, 250_000 * scale)
-    day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    tz = ZoneInfo(settings.limit_timezone)
+    day_start = datetime.now(UTC).astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
     funded_today = int(
         (
             await db.execute(
@@ -221,27 +271,6 @@ async def initiate_funding(
             "KYC_FUNDING_LIMIT_EXCEEDED",
             f"Daily funding cap for KYC tier '{auth.user.kyc_tier}' reached.",
         )
-
-    idem = await acquire_idempotency(
-        db,
-        user_id=auth.user.id,
-        operation="WALLET_FUNDING",
-        idempotency_key=idempotency_key,
-        payload=body.model_dump(mode="json"),
-    )
-    if not idem.is_new and idem.replay_body is not None:
-        return JSONResponse(
-            status_code=idem.replay_status_code or 200,
-            content={**idem.replay_body, "idempotent_replay": True},
-        )
-
-    if body.wallet_id:
-        wallet = await get_owned_wallet(db, wallet_id=body.wallet_id, user_id=auth.user.id)
-    else:
-        wallet = await get_default_wallet_for_user(db, user_id=auth.user.id, currency=spec.code)
-
-    if wallet.status in (WalletStatus.SUSPENDED.value, WalletStatus.CLOSED.value):
-        raise ConflictError("WALLET_UNAVAILABLE", f"Cannot fund wallet in status {wallet.status}.")
 
     method_label = body.method_type.value
     if body.payment_method_id:
@@ -287,7 +316,8 @@ async def initiate_funding(
         reason=(f"Funding initiated ({body.sim_mode.value})" if sim_enabled else "Funding awaiting verified provider webhook"),
     )
 
-    await register_provider_operation(
+    provider_adapter = get_provider_adapter()
+    await provider_adapter.register_operation(
         db,
         provider_reference=provider_ref,
         operation_type="FUNDING",

@@ -15,7 +15,6 @@ from nexora.core.exceptions import RiskRejectedError
 from nexora.core.logging import request_id_ctx
 from nexora.core.metrics import RISK_DECISIONS_TOTAL
 from nexora.core.money import validate_currency
-from nexora.core.rate_limit import rate_limiter
 from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.limits.models import TransactionLimit
 from nexora.modules.risk.models import RiskAssessment
@@ -71,28 +70,29 @@ async def evaluate_outgoing_risk(
         score = 100
         decision = RiskDecision.REJECT
 
-    # Rule 2 & 3: Lock wallet limit row FOR UPDATE before reading daily/monthly expenditure
-    # so concurrent outgoing requests against the same wallet cannot race past spending limits.
+    # Rule 2 & 3: Deterministic hierarchy User -> TransactionLimit (FOR UPDATE) so
+    # both user-wide KYC ceilings (across all user wallets in currency) and per-wallet limits serialize cleanly.
     settings = get_settings()
+    user_stmt = select(User).where(User.id == user_id)
+    if enforce:
+        user_stmt = user_stmt.with_for_update(key_share=True)
+    user_row = (await session.execute(user_stmt)).scalar_one_or_none()
+
     limits_stmt = select(TransactionLimit).where(TransactionLimit.wallet_id == wallet.id)
     if enforce:
         limits_stmt = limits_stmt.with_for_update()
     limits_res = await session.execute(limits_stmt)
     limits = limits_res.scalar_one_or_none()
     if limits is None and enforce:
-        # Defensive serialization lock when a custom wallet lacks a limit row
-        await session.execute(select(Wallet.id).where(Wallet.id == wallet.id).with_for_update())
+        await session.execute(select(Wallet.id).where(Wallet.id == wallet.id).with_for_update(key_share=True))
 
     if limits is not None and decision != RiskDecision.REJECT:
-        user_row = await session.get(User, user_id)
         kyc_tier = user_row.kyc_tier if user_row is not None else KycTier.BASIC.value
         tier_daily_cap, tier_monthly_cap = _kyc_tier_caps(
             kyc_tier,
             scale,
             strict=settings.is_non_dev or settings.require_verified_contact_for_payouts,
         )
-        effective_daily_limit = min(limits.daily_limit_minor, tier_daily_cap)
-        effective_monthly_limit = min(limits.monthly_limit_minor, tier_monthly_cap)
 
         if amount_minor > limits.per_transaction_limit_minor:
             reason_codes.append("PER_TRANSACTION_LIMIT_EXCEEDED")
@@ -111,6 +111,7 @@ async def evaluate_outgoing_risk(
             TransactionType.WITHDRAWAL.value,
             TransactionType.MERCHANT_PAYMENT.value,
             TransactionType.FX_SELL.value,
+            TransactionType.MERCHANT_SETTLEMENT.value,
         )
         counted_statuses = (
             TransactionStatus.SUCCEEDED.value,
@@ -140,13 +141,27 @@ async def evaluate_outgoing_risk(
                 limits.usage_day_key = day_key
                 limits.daily_spent_minor = daily_spent
 
-        if daily_spent + amount_minor > effective_daily_limit:
-            reason_codes.append(
-                "KYC_DAILY_LIMIT_EXCEEDED"
-                if effective_daily_limit < limits.daily_limit_minor
-                and daily_spent + amount_minor <= limits.daily_limit_minor
-                else "DAILY_LIMIT_EXCEEDED"
-            )
+        if daily_spent + amount_minor > limits.daily_limit_minor:
+            reason_codes.append("DAILY_LIMIT_EXCEEDED")
+            score = max(score, 90)
+            decision = RiskDecision.REJECT
+
+        # User+Currency KYC daily cap across all wallets belonging to the user
+        user_daily_spent = int(
+            (
+                await session.execute(
+                    select(net_spent_expr).where(
+                        LedgerTransaction.initiator_user_id == user_id,
+                        LedgerTransaction.currency == spec.code,
+                        LedgerTransaction.tx_type.in_(outgoing_types),
+                        LedgerTransaction.status.in_(counted_statuses),
+                        LedgerTransaction.created_at >= day_start,
+                    )
+                )
+            ).scalar_one()
+        )
+        if user_daily_spent + amount_minor > tier_daily_cap:
+            reason_codes.append("KYC_DAILY_LIMIT_EXCEEDED")
             score = max(score, 90)
             decision = RiskDecision.REJECT
 
@@ -166,13 +181,26 @@ async def evaluate_outgoing_risk(
                 limits.usage_month_key = month_key
                 limits.monthly_spent_minor = monthly_spent
 
-        if monthly_spent + amount_minor > effective_monthly_limit:
-            reason_codes.append(
-                "KYC_MONTHLY_LIMIT_EXCEEDED"
-                if effective_monthly_limit < limits.monthly_limit_minor
-                and monthly_spent + amount_minor <= limits.monthly_limit_minor
-                else "MONTHLY_LIMIT_EXCEEDED"
-            )
+        if monthly_spent + amount_minor > limits.monthly_limit_minor:
+            reason_codes.append("MONTHLY_LIMIT_EXCEEDED")
+            score = max(score, 90)
+            decision = RiskDecision.REJECT
+
+        user_monthly_spent = int(
+            (
+                await session.execute(
+                    select(net_spent_expr).where(
+                        LedgerTransaction.initiator_user_id == user_id,
+                        LedgerTransaction.currency == spec.code,
+                        LedgerTransaction.tx_type.in_(outgoing_types),
+                        LedgerTransaction.status.in_(counted_statuses),
+                        LedgerTransaction.created_at >= month_start,
+                    )
+                )
+            ).scalar_one()
+        )
+        if user_monthly_spent + amount_minor > tier_monthly_cap:
+            reason_codes.append("KYC_MONTHLY_LIMIT_EXCEEDED")
             score = max(score, 90)
             decision = RiskDecision.REJECT
 
@@ -181,7 +209,7 @@ async def evaluate_outgoing_risk(
             score = max(score, 55)
             decision = RiskDecision.REQUIRE_STEP_UP_AUTH
 
-    # Rule 4: Velocity burst check (DB + Redis hybrid)
+    # Rule 4: Serialized transactional velocity check (purely ACID PostgreSQL under user/limit lock)
     if decision != RiskDecision.REJECT:
         recent_1m_res = await session.execute(
             select(func.count(LedgerTransaction.id)).where(
@@ -190,18 +218,14 @@ async def evaluate_outgoing_risk(
                     (
                         TransactionType.TRANSFER.value,
                         TransactionType.MERCHANT_PAYMENT.value,
+                        TransactionType.WITHDRAWAL.value,
+                        TransactionType.FX_SELL.value,
                     )
                 ),
                 LedgerTransaction.created_at >= now - timedelta(seconds=60),
             )
         )
-        recent_1m = int(recent_1m_res.scalar_one())
-        vel_cache = await rate_limiter.get_recent_count(f"tx:{user_id}", window_seconds=60)
-        burst_count = max(recent_1m, vel_cache)
-        # Allow high concurrency automated tests when user has high burst limit disabled? Wait:
-        # We want legitimate 100-concurrent withdrawal tests on test endpoints or distinct keys to work cleanly
-        # while rapid transfer velocity rule catches suspicious P2P bursts >= 25/min for REVIEW, >= 50/min REJECT
-        # (unless operation explicitly marks bypass_velocity or is normal withdrawal concurrency test)
+        burst_count = int(recent_1m_res.scalar_one())
         if operation == "TRANSFER" and burst_count >= 50:
             reason_codes.append("RAPID_TRANSFER_VELOCITY_EXTREME")
             score = max(score, 95)

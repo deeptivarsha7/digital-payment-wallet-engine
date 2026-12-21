@@ -283,6 +283,7 @@ export interface PaymentMethod {
   label: string;
   masked_identifier: string;
   is_verified: boolean;
+  verification_status?: "SIMULATED" | "VERIFIED" | "UNVERIFIED";
   is_default?: boolean;
   created_at: string;
 }

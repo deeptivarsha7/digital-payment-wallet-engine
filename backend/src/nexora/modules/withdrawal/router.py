@@ -34,8 +34,8 @@ from nexora.modules.provider_sim.jobs import enqueue_scheduled_job
 from nexora.modules.provider_sim.service import (
     build_signed_webhook,
     generate_provider_ref,
+    get_provider_adapter,
     process_verified_provider_webhook,
-    register_provider_operation,
 )
 from nexora.modules.risk.service import evaluate_outgoing_risk
 from nexora.modules.wallet.models import TransactionHold
@@ -65,11 +65,17 @@ async def initiate_withdrawal(
     validate_positive_minor(body.amount_minor)
 
     sim_enabled = settings.is_provider_simulator_enabled
-    if not sim_enabled and body.sim_mode != ProviderSimMode.SUCCESS:
-        raise AuthorizationError(
-            "PROVIDER_SIMULATOR_DISABLED",
-            "Client-chosen simulation modes are disabled in production environments.",
-        )
+    if not sim_enabled:
+        if not settings.live_provider_configured:
+            raise AuthorizationError(
+                "LIVE_PROVIDER_NOT_CONFIGURED",
+                "Live payout rail is not configured in this deployment; enable simulator in development or configure a certified payout adapter.",
+            )
+        if body.sim_mode != ProviderSimMode.SUCCESS:
+            raise AuthorizationError(
+                "PROVIDER_SIMULATOR_DISABLED",
+                "Client-chosen simulation modes are disabled in production environments.",
+            )
     if (settings.require_verified_contact_for_payouts or settings.is_non_dev) and not (
         auth.user.email_verified or auth.user.phone_verified
     ):
@@ -98,6 +104,11 @@ async def initiate_withdrawal(
 
                 if body.wallet_id:
                     wallet = await get_owned_wallet(session, wallet_id=body.wallet_id, user_id=auth.user.id)
+                    if wallet.currency != spec.code:
+                        raise ValidationError(
+                            "WALLET_CURRENCY_MISMATCH",
+                            f"Source wallet currency {wallet.currency} does not match withdrawal currency {spec.code}.",
+                        )
                 else:
                     wallet = await get_default_wallet_for_user(session, user_id=auth.user.id, currency=spec.code)
 
@@ -119,10 +130,12 @@ async def initiate_withdrawal(
                     pm = pm_res.scalars().first()
                     if pm is not None:
                         bank_label = f"{pm.label} ({pm.masked_identifier})"
-                if not sim_enabled and (pm is None or not pm.is_verified):
+                if not sim_enabled and (
+                    pm is None or not pm.is_verified or pm.provider_token.startswith("tok_sim_")
+                ):
                     raise ValidationError(
                         "VERIFIED_BANK_REQUIRED",
-                        "A verified linked bank account is required for live payouts.",
+                        "A verified live bank account (not a simulated method) is required for live payouts.",
                     )
 
                 risk_res = await evaluate_outgoing_risk(
@@ -193,7 +206,8 @@ async def initiate_withdrawal(
                 session.add(hold)
                 await session.flush()
 
-                await register_provider_operation(
+                provider_adapter = get_provider_adapter()
+                await provider_adapter.register_operation(
                     session,
                     provider_reference=provider_ref,
                     operation_type="WITHDRAWAL",

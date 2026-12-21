@@ -420,6 +420,27 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
             </button>
           </div>
         )}
+        <div
+          style={{
+            margin: "12px 30px 0",
+            padding: "7px 14px",
+            borderRadius: 10,
+            background: "rgba(37, 99, 235, 0.08)",
+            border: "1px solid rgba(37, 99, 235, 0.2)",
+            fontSize: 12,
+            color: "var(--text-secondary)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>
+            <strong style={{ color: "var(--text-accent)" }}>SIMULATED RAIL MODE:</strong>{" "}
+            Balances, bank funding/payouts, KYC tiers, and FX rates run on the NexaPay simulator using virtual demo funds (no real money transfers).
+          </span>
+        </div>
         <main className="page-content">{children}</main>
       </div>
       <ToastStack />

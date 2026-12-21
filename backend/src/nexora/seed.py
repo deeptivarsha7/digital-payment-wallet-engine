@@ -5,6 +5,7 @@ import secrets
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexora.core.config import get_settings
 from nexora.core.database import dispose_database, get_session_factory
 from nexora.core.enums import (
     EntryType,
@@ -137,6 +138,8 @@ async def _ensure_flagship_demo_extensions(db: AsyncSession) -> None:
 
 
 async def seed_demo_data() -> None:
+    if get_settings().is_non_dev:
+        raise RuntimeError("Refusing to seed predictable demo accounts when APP_ENV is non-development.")
     factory = get_session_factory()
     async with factory() as db:
         existing_admin = (

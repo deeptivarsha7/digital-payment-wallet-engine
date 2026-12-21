@@ -60,6 +60,7 @@ class Settings(BaseSettings):
 
     # Provider webhook & simulator
     enable_provider_simulator: bool | None = None
+    live_provider_configured: bool = False
     provider_webhook_secret: str = "dev-only-provider-webhook-hmac-secret-2026"
     provider_webhook_previous_secret: str | None = None
     provider_simulator_latency_ms: int = 10

@@ -1,5 +1,6 @@
 """Comprehensive P0/P1/P2 audit verification & failure-drill regression suite."""
 
+import asyncio
 import time
 import uuid
 from datetime import UTC, datetime
@@ -12,13 +13,17 @@ from sqlalchemy import update
 
 from nexora.core.config import Settings, get_settings
 from nexora.core.database import get_session_factory
+from nexora.core.exceptions import ConflictError
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.limits.models import TransactionLimit
 from nexora.modules.outbox.worker import purge_expired_outbox_records
-from nexora.modules.reconciliation.service import run_reconciliation
+from nexora.modules.provider_sim.models import ProviderTransaction
+from nexora.modules.reconciliation.models import ReconciliationDiscrepancy, ReconciliationRun
+from nexora.modules.reconciliation.service import resolve_discrepancy, run_reconciliation
 from nexora.modules.recurring.router import _advance_next_run
 from nexora.modules.user.models import User
 from nexora.modules.wallet.models import Wallet
+from nexora.seed import seed_demo_data
 from tests.conftest import fund_wallet_instant, register_and_login
 
 
@@ -52,11 +57,31 @@ async def test_production_funding_and_simulator_isolation(client: AsyncClient, m
 
     monkeypatch.setattr(settings, "app_env", "production")
     monkeypatch.setattr(settings, "enable_provider_simulator", None)
+    monkeypatch.setattr(settings, "live_provider_configured", False)
     monkeypatch.setattr(settings, "require_verified_contact_for_payouts", True)
 
     assert settings.is_provider_simulator_enabled is False
 
-    # Non-SUCCESS client sim_mode rejected cleanly in production
+    # Without live_provider_configured=True, production MUST fail closed on BOTH funding and withdrawal
+    unconfigured_fund = await client.post(
+        "/api/v1/funding",
+        json={"amount_minor": 50_000, "currency": "INR", "method_type": "UPI_GATEWAY"},
+        headers=_hdr(u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    assert unconfigured_fund.status_code == 403
+    assert unconfigured_fund.json()["error"]["code"] == "LIVE_PROVIDER_NOT_CONFIGURED"
+
+    unconfigured_wdr = await client.post(
+        "/api/v1/withdrawals",
+        json={"amount_minor": 5_000, "currency": "INR"},
+        headers=_hdr(u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    assert unconfigured_wdr.status_code == 403
+    assert unconfigured_wdr.json()["error"]["code"] == "LIVE_PROVIDER_NOT_CONFIGURED"
+
+    # Once a live webhook provider is explicitly configured, simulator flags remain blocked cleanly
+    monkeypatch.setattr(settings, "live_provider_configured", True)
+
     blocked_sim = await client.post(
         "/api/v1/funding",
         json={"amount_minor": 50_000, "currency": "INR", "method_type": "UPI_GATEWAY", "sim_mode": "FAIL"},
@@ -65,7 +90,7 @@ async def test_production_funding_and_simulator_isolation(client: AsyncClient, m
     assert blocked_sim.status_code == 403
     assert blocked_sim.json()["error"]["code"] == "PROVIDER_SIMULATOR_DISABLED"
 
-    # Default funding in production waits PENDING for signed provider webhook (balance stays 0!)
+    # Default funding waits PENDING for signed provider webhook (balance stays 0!)
     pending_fund = await client.post(
         "/api/v1/funding",
         json={"amount_minor": 50_000, "currency": "INR", "method_type": "UPI_GATEWAY", "sim_mode": "SUCCESS"},
@@ -457,3 +482,232 @@ async def test_business_tz_limits_repeatable_read_recon_and_recurring_calendar(
     purged = await purge_expired_outbox_records(retention_days=30)
     assert purged >= 0
     _ = rate_limiter
+
+
+@pytest.mark.asyncio
+async def test_funding_idempotency_replay_before_cap_and_currency_mismatch(client: AsyncClient):
+    u = await register_and_login(
+        client, email="fund.cap.replay@nexora.dev", phone="+919820001071", full_name="Cap Replay"
+    )
+    usd_w = await client.post(
+        "/api/v1/wallets",
+        json={"currency": "USD", "label": "USD Vault"},
+        headers=_hdr(u),
+    )
+    assert usd_w.status_code == 201
+    usd_wid = usd_w.json()["id"]
+
+    # Wallet-currency mismatch caught early on BOTH funding and withdrawal
+    bad_fund = await client.post(
+        "/api/v1/funding",
+        json={"wallet_id": usd_wid, "amount_minor": 5_000, "currency": "INR", "method_type": "BANK_ACCOUNT"},
+        headers=_hdr(u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    assert bad_fund.status_code == 422
+    assert bad_fund.json()["error"]["code"] == "WALLET_CURRENCY_MISMATCH"
+
+    bad_wdr = await client.post(
+        "/api/v1/withdrawals",
+        json={"wallet_id": usd_wid, "amount_minor": 5_000, "currency": "INR"},
+        headers=_hdr(u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    assert bad_wdr.status_code == 422
+    assert bad_wdr.json()["error"]["code"] == "WALLET_CURRENCY_MISMATCH"
+
+    # Simulated payment method explicitly exposes SIMULATED verification_status
+    pm = await client.post(
+        "/api/v1/funding/payment-methods",
+        json={"method_type": "BANK_ACCOUNT", "label": "Demo Bank", "masked_identifier": "DEMO-1111"},
+        headers=_hdr(u),
+    )
+    assert pm.status_code == 201
+    assert pm.json()["verification_status"] == "SIMULATED"
+
+    # Fill daily BASIC KYC funding cap (250,000 * 100 = 25,000,000 minor) with one idempotent request
+    cap_key = str(uuid.uuid4())
+    f1 = await client.post(
+        "/api/v1/funding",
+        json={"amount_minor": 25_000_000, "currency": "INR", "method_type": "BANK_ACCOUNT"},
+        headers=_hdr(u, {"Idempotency-Key": cap_key}),
+    )
+    assert f1.status_code == 201
+
+    # Retrying exact same Idempotency-Key after cap reached MUST return cached replay cleanly
+    f_replay = await client.post(
+        "/api/v1/funding",
+        json={"amount_minor": 25_000_000, "currency": "INR", "method_type": "BANK_ACCOUNT"},
+        headers=_hdr(u, {"Idempotency-Key": cap_key}),
+    )
+    assert f_replay.status_code in (200, 201)
+    assert f_replay.json()["idempotent_replay"] is True
+    assert f_replay.json()["transaction_id"] == f1.json()["transaction_id"]
+
+
+@pytest.mark.asyncio
+async def test_payment_request_race_idempotency_and_accept_replay(client: AsyncClient):
+    req_u = await register_and_login(
+        client, email="pr.req@nexora.dev", phone="+919820001081", full_name="PR Requester"
+    )
+    payer = await register_and_login(
+        client, email="pr.pay@nexora.dev", phone="+919820001082", full_name="PR Payer"
+    )
+    await fund_wallet_instant(client, token=payer["access_token"], amount_minor=100_000)
+
+    # Idempotent payment request creation & replay
+    ckey = str(uuid.uuid4())
+    c1 = await client.post(
+        "/api/v1/payment-requests",
+        json={"payer_email": "pr.pay@nexora.dev", "amount_minor": 10_000, "currency": "INR"},
+        headers=_hdr(req_u, {"Idempotency-Key": ckey}),
+    )
+    assert c1.status_code == 201
+    c2 = await client.post(
+        "/api/v1/payment-requests",
+        json={"payer_email": "pr.pay@nexora.dev", "amount_minor": 10_000, "currency": "INR"},
+        headers=_hdr(req_u, {"Idempotency-Key": ckey}),
+    )
+    assert c2.json()["idempotent_replay"] is True
+    assert c2.json()["id"] == c1.json()["id"]
+
+    # Accept + replay after ACCEPTED status succeeds via HTTP idempotency
+    pr_id = c1.json()["id"]
+    akey = str(uuid.uuid4())
+    a1 = await client.post(
+        f"/api/v1/payment-requests/{pr_id}/accept",
+        headers=_hdr(payer, {"Idempotency-Key": akey}),
+    )
+    assert a1.status_code == 200 and a1.json()["status"] == "ACCEPTED"
+    a_replay = await client.post(
+        f"/api/v1/payment-requests/{pr_id}/accept",
+        headers=_hdr(payer, {"Idempotency-Key": akey}),
+    )
+    assert a_replay.status_code == 200 and a_replay.json()["idempotent_replay"] is True
+
+    # Concurrent accept vs cancel serialize cleanly: strictly 1 succeeds, 1 returns 409
+    c3 = await client.post(
+        "/api/v1/payment-requests",
+        json={"payer_email": "pr.pay@nexora.dev", "amount_minor": 5_000, "currency": "INR"},
+        headers=_hdr(req_u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    pr2_id = c3.json()["id"]
+    res_accept, res_cancel = await asyncio.gather(
+        client.post(f"/api/v1/payment-requests/{pr2_id}/accept", headers=_hdr(payer, {"Idempotency-Key": str(uuid.uuid4())})),
+        client.post(f"/api/v1/payment-requests/{pr2_id}/cancel", headers=_hdr(req_u)),
+    )
+    codes = sorted([res_accept.status_code, res_cancel.status_code])
+    assert codes == [200, 409]
+
+
+@pytest.mark.asyncio
+async def test_multi_wallet_user_kyc_ceiling_and_prod_seed_guard(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    u = await register_and_login(
+        client, email="multi.kyc@nexora.dev", phone="+919820001091", full_name="Multi KYC"
+    )
+    await register_and_login(
+        client, email="multi.recip@nexora.dev", phone="+919820001092", full_name="Multi Recip"
+    )
+    w2_res = await client.post(
+        "/api/v1/wallets",
+        json={"currency": "INR", "label": "Secondary INR"},
+        headers=_hdr(u),
+    )
+    assert w2_res.status_code == 201
+    w1_id = u["default_wallet_id"]
+    w2_id = w2_res.json()["id"]
+
+    await fund_wallet_instant(client, token=u["access_token"], amount_minor=1_500_000, wallet_id=w1_id)
+    await fund_wallet_instant(client, token=u["access_token"], amount_minor=1_500_000, wallet_id=w2_id)
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "require_verified_contact_for_payouts", True)
+
+    # Spend ₹6,000 from Wallet 1 -> allowed under ₹10,000 BASIC user KYC daily cap
+    t1 = await client.post(
+        "/api/v1/transfers",
+        json={
+            "recipient_email": "multi.recip@nexora.dev",
+            "source_wallet_id": w1_id,
+            "amount_minor": 600_000,
+            "currency": "INR",
+        },
+        headers=_hdr(u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    assert t1.status_code == 201
+
+    # Spend ₹5,000 from SECOND INR Wallet -> cumulative user INR spend ₹11,000 > ₹10,000 KYC cap!
+    t2 = await client.post(
+        "/api/v1/transfers",
+        json={
+            "recipient_email": "multi.recip@nexora.dev",
+            "source_wallet_id": w2_id,
+            "amount_minor": 500_000,
+            "currency": "INR",
+        },
+        headers=_hdr(u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    assert t2.status_code == 403
+    assert "KYC_DAILY_LIMIT_EXCEEDED" in t2.json()["error"]["details"]["reason_codes"]
+
+    # Production seed safeguard raises cleanly
+    monkeypatch.setattr(settings, "app_env", "production")
+    with pytest.raises(RuntimeError, match="Refusing to seed"):
+        await seed_demo_data()
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_shared_evidence_validation_and_ready_probe(
+    client: AsyncClient, prepare_database: None
+):
+    ready = await client.get("/health/ready")
+    assert ready.status_code == 200
+    body = ready.json()
+    assert body["database"] == "connected"
+    assert "kafka_enabled" in body and "worker_mode" in body and "provider_mode" in body
+
+    u = await register_and_login(
+        client, email="recon.evid@nexora.dev", phone="+919820001095", full_name="Recon Evidence"
+    )
+    f = await client.post(
+        "/api/v1/funding",
+        json={"amount_minor": 50_000, "currency": "INR", "method_type": "BANK_ACCOUNT", "sim_mode": "TIMEOUT"},
+        headers=_hdr(u, {"Idempotency-Key": str(uuid.uuid4())}),
+    )
+    assert f.status_code == 201
+    tx_id = uuid.UUID(f.json()["transaction_id"])
+    pref = f.json()["provider_reference"]
+
+    async with get_session_factory()() as db:
+        await db.execute(
+            update(ProviderTransaction)
+            .where(ProviderTransaction.provider_reference == pref)
+            .values(operation_type="WITHDRAWAL", status="SUCCEEDED")
+        )
+        run = ReconciliationRun(status="COMPLETED")
+        db.add(run)
+        await db.flush()
+        disc = ReconciliationDiscrepancy(
+            run_id=run.id,
+            provider_reference=pref,
+            internal_transaction_id=tx_id,
+            discrepancy_type="STATUS_MISMATCH",
+            provider_status="SUCCEEDED",
+            internal_status="UNKNOWN",
+            provider_amount_minor=50_000,
+            internal_amount_minor=50_000,
+            currency="INR",
+        )
+        db.add(disc)
+        await db.flush()
+        with pytest.raises(ConflictError) as exc_info:
+            await resolve_discrepancy(
+                db,
+                discrepancy_id=disc.id,
+                action="RECOVER",
+                note="Attempt mismatched operation recovery",
+                actor_user_id=uuid.UUID(u["user"]["id"]),
+                actor_role="ADMIN",
+            )
+        assert exc_info.value.code == "PROVIDER_OPERATION_MISMATCH"
+        await db.rollback()

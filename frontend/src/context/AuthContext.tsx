@@ -84,8 +84,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     refreshAll();
   }, [refreshAll]);
 
+  const activeUserId = user?.id || null;
+
   useEffect(() => {
-    if (!user) {
+    if (!activeUserId) {
       setWsConnected(false);
       return;
     }
@@ -163,11 +165,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
-  }, [user, refreshAll, pushToast]);
+  }, [activeUserId, refreshAll, pushToast]);
 
   const loginWithSession = async (access: string, profile: UserProfile) => {
     setAccessToken(access);
     setUser(profile);
+    setLoading(false);
     await refreshAll();
   };
 

@@ -61,7 +61,7 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
     ].includes(s)
   ) {
     cls = "badge-danger";
-  } else if (["REFUNDED", "RELEASED", "REVERSED", "LOCAL_EVENT_BUS", "KAFKA"].includes(s)) {
+  } else if (["REFUNDED", "RELEASED", "REVERSED", "LOCAL_EVENT_BUS", "KAFKA", "SIMULATED"].includes(s)) {
     cls = "badge-info";
   } else if (["RESOLVED_IGNORED", "EXPIRED", "CANCELLED"].includes(s)) {
     cls = "badge-neutral";

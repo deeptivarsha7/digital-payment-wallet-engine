@@ -1,6 +1,7 @@
 # Production-Hardened Docker Compose Override
 # Enforces non-default secrets, least-privilege `nexora_app` runtime DB login,
-# Redis authentication, TLS-ready proxy ingress, and zero public DB/Redis/Kafka port bindings.
+# non-superuser `nexora_migrator` schema migration credentials, Redis & Kafka activation,
+# protected `/metrics` bearer scraping, and zero public DB/Redis/Kafka/HTTP port bindings.
 #
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
@@ -10,13 +11,18 @@ x-prod-env: &prod-env
   ENABLE_DEV_OTP_ECHO: "false"
   COOKIE_SECURE: "true"
   RATE_LIMIT_FAIL_CLOSED_AUTH: "true"
+  REDIS_ENABLED: "true"
+  KAFKA_ENABLED: "true"
+  LIVE_PROVIDER_CONFIGURED: "${LIVE_PROVIDER_CONFIGURED:-false}"
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-nexora_app}:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
-  DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
+  DB_POOL_SIZE: "${DB_POOL_SIZE:-10}"
+  DB_MAX_OVERFLOW: "${DB_MAX_OVERFLOW:-10}"
   REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
   JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set >=32 char random JWT_SECRET_KEY}
   PROVIDER_WEBHOOK_SECRET: ${PROVIDER_WEBHOOK_SECRET:?Set >=32 char random PROVIDER_WEBHOOK_SECRET}
   MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set >=32 char random independent MFA_ENCRYPTION_KEY}
   MFA_PREVIOUS_ENCRYPTION_KEY: ${MFA_PREVIOUS_ENCRYPTION_KEY:-}
+  METRICS_TOKEN: ${METRICS_TOKEN:?Set >=32 char random METRICS_TOKEN}
   CORS_ORIGINS: ${CORS_ORIGINS:?Set explicit allowed production HTTPS origins JSON array}
 
 services:
@@ -42,7 +48,8 @@ services:
   migrator:
     environment:
       <<: *prod-env
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
+      DATABASE_URL: postgresql+asyncpg://nexora_migrator:${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
+      DATABASE_SYNC_URL: postgresql+psycopg://nexora_migrator:${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
     command: ["alembic", "upgrade", "head"]
 
   backend:
@@ -54,24 +61,53 @@ services:
   outbox-worker:
     environment:
       <<: *prod-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
 
   notification-worker:
     environment:
       <<: *prod-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
 
   provider-jobs-worker:
     environment:
       <<: *prod-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
 
   recurring-worker:
     environment:
       <<: *prod-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
 
   reconciler:
     environment:
       <<: *prod-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
+
+  frontend:
+    # Exposed solely via external TLS-terminating reverse proxy / ingress
+    ports: !override []
+
+  prometheus:
+    ports: !override []
+    volumes:
+      - ./infrastructure/prometheus/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      - nexora_promdata:/prometheus
+    entrypoint:
+      [
+        "sh",
+        "-c",
+        "printf '%s' \"$$METRICS_TOKEN\" > /tmp/metrics_token && exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus",
+      ]
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:?Set >=32 char random METRICS_TOKEN}
 
   grafana:
+    ports: !override []
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER is required}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required}

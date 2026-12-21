@@ -7,10 +7,12 @@ x-common-backend-env: &common-backend-env
   DEBUG: ${DEBUG:-true}
   ENABLE_DEV_OTP_ECHO: ${ENABLE_DEV_OTP_ECHO:-true}
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-nexora_app}:${POSTGRES_APP_PASSWORD:-nexora_app_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
-  DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
   REDIS_ENABLED: ${REDIS_ENABLED:-true}
   REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:-nexora_redis_dev_pass}@redis:6379/0}
   RATE_LIMIT_FAIL_CLOSED_AUTH: ${RATE_LIMIT_FAIL_CLOSED_AUTH:-false}
+  LIVE_PROVIDER_CONFIGURED: ${LIVE_PROVIDER_CONFIGURED:-false}
   KAFKA_ENABLED: ${KAFKA_ENABLED:-true}
   KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
   JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-change-this-256-bit-nexora-secret-key-for-local-testing-2026}
@@ -88,9 +90,9 @@ services:
         condition: service_healthy
     environment:
       <<: *common-backend-env
-      # Migrator connects as schema owner (`nexora`), never as restricted runtime role `nexora_app`
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
-      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-nexora_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
+      # Migrator connects strictly as dedicated non-superuser `nexora_migrator` schema owner
+      DATABASE_URL: postgresql+asyncpg://nexora_migrator:${POSTGRES_MIGRATOR_PASSWORD:-nexora_migrator_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
+      DATABASE_SYNC_URL: postgresql+psycopg://nexora_migrator:${POSTGRES_MIGRATOR_PASSWORD:-nexora_migrator_dev_pass}@postgres:5432/${POSTGRES_DB:-nexora_wallet}
     command: ["sh", "-c", "alembic upgrade head && python -m nexora.seed"]
     restart: "no"
 
@@ -142,6 +144,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *common-backend-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
     command: ["python", "-m", "nexora.workers.outbox_worker"]
 
   notification-worker:
@@ -159,6 +163,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *common-backend-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
     command: ["python", "-m", "nexora.workers.notification_worker"]
 
   provider-jobs-worker:
@@ -172,6 +178,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *common-backend-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
     command: ["python", "-m", "nexora.workers.scheduled_jobs_worker"]
 
   recurring-worker:
@@ -185,6 +193,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *common-backend-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
     command: ["python", "-m", "nexora.workers.recurring_worker"]
 
   reconciler:
@@ -202,6 +212,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *common-backend-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
     command: ["python", "-m", "nexora.workers.reconciler", "--interval", "3600"]
 
   frontend:

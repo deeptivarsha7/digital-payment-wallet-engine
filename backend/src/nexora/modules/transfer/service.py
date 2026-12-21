@@ -14,7 +14,6 @@ from nexora.core.enums import (
 )
 from nexora.core.exceptions import ConflictError, NotFoundError, ValidationError
 from nexora.core.money import format_minor, validate_currency, validate_positive_minor
-from nexora.core.rate_limit import rate_limiter
 from nexora.modules.analytics.budget_alerts import evaluate_budget_thresholds
 from nexora.modules.contacts.models import Beneficiary
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
@@ -230,5 +229,4 @@ async def execute_p2p_transfer(
         status_code=201,
         response_body=response_body,
     )
-    await rate_limiter.record_velocity_event(f"tx:{sender_user.id}", window_seconds=60)
     return 201, response_body

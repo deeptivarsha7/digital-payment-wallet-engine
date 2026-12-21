@@ -1,9 +1,11 @@
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Header
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import or_, select
+from sqlalchemy import CursorResult, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db
@@ -13,6 +15,7 @@ from nexora.core.money import format_minor, validate_currency, validate_positive
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
+from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
 from nexora.modules.ledger.service import append_outbox_event, generate_reference
 from nexora.modules.notification.models import Notification
 from nexora.modules.notification.router import ws_hub
@@ -102,6 +105,7 @@ async def list_payment_requests(
 @router.post("", status_code=201)
 async def create_payment_request(
     body: CreatePaymentRequestBody,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
@@ -110,6 +114,21 @@ async def create_payment_request(
 
     if body.payer_id is None and body.payer_email is None and not body.payer_identifier:
         raise ValidationError("PAYER_REQUIRED", "Specify payer_id, payer_email, or payer_identifier.")
+
+    idem = None
+    if idempotency_key:
+        idem = await acquire_idempotency(
+            db,
+            user_id=auth.user.id,
+            operation="PAYMENT_REQUEST_CREATE",
+            idempotency_key=idempotency_key,
+            payload=body.model_dump(mode="json"),
+        )
+        if not idem.is_new and idem.replay_body is not None:
+            return JSONResponse(
+                status_code=idem.replay_status_code or 200,
+                content={**idem.replay_body, "idempotent_replay": True},
+            )
 
     payer = await resolve_user_by_identifier(
         db,
@@ -158,18 +177,42 @@ async def create_payment_request(
             "description": pr.description,
         },
     )
+    resp = _serialize_pr(pr, {auth.user.id: auth.user, payer.id: payer})
+    if idem is not None:
+        await complete_idempotency(
+            db,
+            record_id=idem.record.id,
+            resource_id=pr.id,
+            status_code=201,
+            response_body=resp,
+        )
     await db.commit()
-    return _serialize_pr(pr, {auth.user.id: auth.user, payer.id: payer})
+    return JSONResponse(status_code=201, content=resp)
 
 
 @router.post("/split", status_code=201)
 async def create_bill_split(
     body: CreateBillSplitBody,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
     """Split a shared bill equally or by custom shares across multiple NexaPay friends."""
     spec = validate_currency(body.currency)
+    idem = None
+    if idempotency_key:
+        idem = await acquire_idempotency(
+            db,
+            user_id=auth.user.id,
+            operation="BILL_SPLIT_CREATE",
+            idempotency_key=idempotency_key,
+            payload=body.model_dump(mode="json"),
+        )
+        if not idem.is_new and idem.replay_body is not None:
+            return JSONResponse(
+                status_code=idem.replay_status_code or 200,
+                content={**idem.replay_body, "idempotent_replay": True},
+            )
     requester_wallet = await ensure_user_wallet_for_currency(db, user_id=auth.user.id, currency=spec.code)
     now = datetime.now(UTC)
     split_group_id = uuid.uuid4()
@@ -243,12 +286,21 @@ async def create_bill_split(
             },
         )
 
-    await db.commit()
-    return {
+    split_resp = {
         "split_group_id": str(split_group_id),
         "currency": spec.code,
         "requests": [_serialize_pr(r, users_map) for r in created_requests],
     }
+    if idem is not None:
+        await complete_idempotency(
+            db,
+            record_id=idem.record.id,
+            resource_id=split_group_id,
+            status_code=201,
+            response_body=split_resp,
+        )
+    await db.commit()
+    return JSONResponse(status_code=201, content=split_resp)
 
 
 @router.post("/{request_id}/accept")
@@ -258,6 +310,21 @@ async def accept_payment_request(
     auth: AuthContext = Depends(require_payment_pin_if_enabled),
     db: AsyncSession = Depends(get_db),
 ):
+    key = idempotency_key or f"payreq-accept-{request_id}"
+    http_idem = await acquire_idempotency(
+        db,
+        user_id=auth.user.id,
+        operation="PAYMENT_REQUEST_ACCEPT_HTTP",
+        idempotency_key=key,
+        payload={"request_id": str(request_id)},
+    )
+    if not http_idem.is_new and http_idem.replay_body is not None:
+        await db.commit()
+        return JSONResponse(
+            status_code=http_idem.replay_status_code or 200,
+            content={**http_idem.replay_body, "idempotent_replay": True},
+        )
+
     res = await db.execute(
         select(PaymentRequest).where(PaymentRequest.id == request_id).with_for_update()
     )
@@ -276,7 +343,6 @@ async def accept_payment_request(
     payer = await db.get(User, auth.user.id)
     if payer is None:
         raise AuthorizationError("USER_NOT_FOUND", "Authenticated user not found.")
-    key = idempotency_key or f"payreq-accept-{pr.id}"
     _, transfer_payload = await execute_p2p_transfer(
         db,
         sender_user=payer,
@@ -291,8 +357,16 @@ async def accept_payment_request(
     pr.status = PaymentRequestStatus.ACCEPTED.value
     pr.linked_transaction_id = uuid.UUID(transfer_payload["transaction_id"])
     pr.updated_at = datetime.now(UTC)
+    resp = {"payment_request_id": str(pr.id), "status": pr.status, "transfer": transfer_payload}
+    await complete_idempotency(
+        db,
+        record_id=http_idem.record.id,
+        resource_id=pr.id,
+        status_code=200,
+        response_body=resp,
+    )
     await db.commit()
-    return {"payment_request_id": str(pr.id), "status": pr.status, "transfer": transfer_payload}
+    return JSONResponse(status_code=200, content=resp)
 
 
 @router.post("/{request_id}/decline")
@@ -301,17 +375,26 @@ async def decline_payment_request(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    pr = await db.get(PaymentRequest, request_id)
+    pr = (
+        await db.execute(select(PaymentRequest).where(PaymentRequest.id == request_id).with_for_update())
+    ).scalar_one_or_none()
     if pr is None:
         raise NotFoundError("PAYMENT_REQUEST_NOT_FOUND", "Payment request not found.")
     if pr.payer_user_id != auth.user.id:
         raise AuthorizationError("FORBIDDEN", "Only the payer can decline this request.")
-    if pr.status != PaymentRequestStatus.PENDING.value:
+    now = datetime.now(UTC)
+    upd = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(PaymentRequest)
+            .where(PaymentRequest.id == request_id, PaymentRequest.status == PaymentRequestStatus.PENDING.value)
+            .values(status=PaymentRequestStatus.DECLINED.value, updated_at=now)
+        ),
+    )
+    if (upd.rowcount or 0) == 0:
         raise ConflictError("INVALID_REQUEST_STATE", f"Cannot decline request in status '{pr.status}'.")
-    pr.status = PaymentRequestStatus.DECLINED.value
-    pr.updated_at = datetime.now(UTC)
     await db.commit()
-    return {"payment_request_id": str(pr.id), "status": pr.status}
+    return {"payment_request_id": str(pr.id), "status": PaymentRequestStatus.DECLINED.value}
 
 
 @router.post("/{request_id}/cancel")
@@ -320,17 +403,26 @@ async def cancel_payment_request(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    pr = await db.get(PaymentRequest, request_id)
+    pr = (
+        await db.execute(select(PaymentRequest).where(PaymentRequest.id == request_id).with_for_update())
+    ).scalar_one_or_none()
     if pr is None:
         raise NotFoundError("PAYMENT_REQUEST_NOT_FOUND", "Payment request not found.")
     if pr.requester_user_id != auth.user.id:
         raise AuthorizationError("FORBIDDEN", "Only the requester can cancel this request.")
-    if pr.status != PaymentRequestStatus.PENDING.value:
+    now = datetime.now(UTC)
+    upd = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(PaymentRequest)
+            .where(PaymentRequest.id == request_id, PaymentRequest.status == PaymentRequestStatus.PENDING.value)
+            .values(status=PaymentRequestStatus.CANCELLED.value, updated_at=now)
+        ),
+    )
+    if (upd.rowcount or 0) == 0:
         raise ConflictError("INVALID_REQUEST_STATE", f"Cannot cancel request in status '{pr.status}'.")
-    pr.status = PaymentRequestStatus.CANCELLED.value
-    pr.updated_at = datetime.now(UTC)
     await db.commit()
-    return {"payment_request_id": str(pr.id), "status": pr.status}
+    return {"payment_request_id": str(pr.id), "status": PaymentRequestStatus.CANCELLED.value}
 
 
 @router.post("/{request_id}/remind")

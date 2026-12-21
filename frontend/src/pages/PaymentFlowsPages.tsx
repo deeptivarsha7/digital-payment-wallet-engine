@@ -7,8 +7,9 @@ import { ScanQrModal } from "../components/ScanQrModal";
 import { parseMajorToMinorStrict, StatusBadge } from "../components/StatusBadge";
 import { StepUpModal } from "../components/StepUpModal";
 import { useAuth } from "../context/AuthContext";
-import { apiRequest, ApiError, newIdempotencyKey } from "../services/api";
+import { apiRequest, ApiError } from "../services/api";
 import { CURRENCY_CODES, stepForCurrency } from "../utils/currency";
+import { loadOrCreateIdempotencyKey, rotateIdempotencyKey } from "../utils/idempotency";
 import type {
   BeneficiaryItem,
   MerchantItem,
@@ -28,7 +29,7 @@ export const AddMoneyPage: React.FC = () => {
   const [methods, setMethods] = useState<PaymentMethod[]>([]);
   const [pmLabel, setPmLabel] = useState("Axis Bank Savings");
   const [pmMask, setPmMask] = useState("AXIS •••• 3104");
-  const [idemKey, setIdemKey] = useState(newIdempotencyKey);
+  const [idemKey, setIdemKey] = useState(() => loadOrCreateIdempotencyKey("add-money"));
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -120,7 +121,7 @@ export const AddMoneyPage: React.FC = () => {
   };
 
   return (
-    <AppLayout title="Add Money" subtitle="Fund your wallet securely via linked bank account, card, or UPI">
+    <AppLayout title="Add Money" subtitle="Add virtual demo funds via simulated bank account, card, or UPI gateway">
       <div className="grid-2" style={{ alignItems: "start" }}>
         <div className="card">
           <h3 style={{ margin: "0 0 14px" }}>Deposit Funds</h3>
@@ -153,7 +154,7 @@ export const AddMoneyPage: React.FC = () => {
                 value={selectedWallet?.id || ""}
                 onChange={(e) => {
                   setWalletId(e.target.value);
-                  if (result) { setIdemKey(newIdempotencyKey()); setResult(null); }
+                  if (result) { setIdemKey(rotateIdempotencyKey("add-money")); setResult(null); }
                 }}
               >
                 {wallets.map((w) => (
@@ -173,7 +174,7 @@ export const AddMoneyPage: React.FC = () => {
                 value={amount}
                 onChange={(e) => {
                   setAmount(e.target.value);
-                  if (result) { setIdemKey(newIdempotencyKey()); setResult(null); }
+                  if (result) { setIdemKey(rotateIdempotencyKey("add-money")); setResult(null); }
                 }}
               />
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
@@ -185,7 +186,7 @@ export const AddMoneyPage: React.FC = () => {
                     style={{ padding: "4px 10px", fontSize: 12 }}
                     onClick={() => {
                       setAmount(preset);
-                      if (result) { setIdemKey(newIdempotencyKey()); setResult(null); }
+                      if (result) { setIdemKey(rotateIdempotencyKey("add-money")); setResult(null); }
                     }}
                   >
                     +{preset}
@@ -229,7 +230,7 @@ export const AddMoneyPage: React.FC = () => {
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => {
-                  setIdemKey(newIdempotencyKey());
+                  setIdemKey(rotateIdempotencyKey("add-money"));
                   setResult(null);
                   setErr(null);
                 }}
@@ -267,8 +268,9 @@ export const AddMoneyPage: React.FC = () => {
                   }}
                 >
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13.5, display: "flex", alignItems: "center", gap: 6 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13.5, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       {m.label}
+                      <StatusBadge status={m.verification_status || "SIMULATED"} />
                       {m.is_default && <span className="badge badge-info" style={{ fontSize: 10, padding: "1px 6px" }}>DEFAULT</span>}
                     </div>
                     <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
@@ -336,7 +338,7 @@ export const SendMoneyPage: React.FC = () => {
   const [amount, setAmount] = useState(() => searchParams.get("am") || "1500");
   const [description, setDescription] = useState(() => searchParams.get("note") || "Rent contribution");
   const [category, setCategory] = useState("TRANSFERS");
-  const [idemKey, setIdemKey] = useState(newIdempotencyKey);
+  const [idemKey, setIdemKey] = useState(() => loadOrCreateIdempotencyKey("send-money"));
   const [lastResult, setLastResult] = useState<Record<string, unknown> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [contactMsg, setContactMsg] = useState<string | null>(null);
@@ -656,7 +658,7 @@ export const SendMoneyPage: React.FC = () => {
             <div className="surface-inset" style={{ padding: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
                 <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 700 }}>DUPLICATE PROTECTION KEY</span>
-                <button type="button" className="btn btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setIdemKey(newIdempotencyKey())}>
+                <button type="button" className="btn btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setIdemKey(rotateIdempotencyKey("send-money"))}>
                   <RefreshCw size={12} /> Rotate Key
                 </button>
               </div>
@@ -792,6 +794,7 @@ export const RequestMoneyPage: React.FC = () => {
         }
         const splitRes = await apiRequest<{ requests: PaymentRequestItem[] }>("/payment-requests/split", {
           method: "POST",
+          idempotencyKey: loadOrCreateIdempotencyKey("bill-split-create"),
           body: {
             participants: cleanParts.map((identifier) => ({ identifier })),
             total_amount_minor: minor,
@@ -799,12 +802,15 @@ export const RequestMoneyPage: React.FC = () => {
             description,
           },
         });
+        rotateIdempotencyKey("bill-split-create");
         setMsg(`Split request sent to ${splitRes.requests.length} people in ${currency}.`);
       } else {
         await apiRequest("/payment-requests", {
           method: "POST",
+          idempotencyKey: loadOrCreateIdempotencyKey("pay-req-create"),
           body: { payer_identifier: payerEmail.trim(), amount_minor: minor, currency, description },
         });
+        rotateIdempotencyKey("pay-req-create");
         setMsg("Payment request sent.");
       }
       load();
@@ -823,10 +829,11 @@ export const RequestMoneyPage: React.FC = () => {
     try {
       await apiRequest(`/payment-requests/${id}/${action}`, {
         method: "POST",
-        idempotencyKey: action === "accept" ? newIdempotencyKey() : undefined,
+        idempotencyKey: action === "accept" ? loadOrCreateIdempotencyKey(`pay-req-accept:${id}`) : undefined,
         stepUpToken: authOpts.stepUpToken,
         transactionPin: authOpts.transactionPin,
       });
+      if (action === "accept") rotateIdempotencyKey(`pay-req-accept:${id}`);
       setMsg(action === "remind" ? "Reminder sent cleanly." : `Payment request ${action}ed.`);
       load();
       await refreshAll();
@@ -1042,7 +1049,7 @@ export const WithdrawPage: React.FC = () => {
   const [selectedMethodId, setSelectedMethodId] = useState("");
   const [amount, setAmount] = useState("1000");
   const [simMode, setSimMode] = useState("SUCCESS");
-  const [idemKey, setIdemKey] = useState(newIdempotencyKey);
+  const [idemKey, setIdemKey] = useState(() => loadOrCreateIdempotencyKey("withdraw"));
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [stepUpOpen, setStepUpOpen] = useState(false);
@@ -1152,7 +1159,7 @@ export const WithdrawPage: React.FC = () => {
   };
 
   return (
-    <AppLayout title="Withdraw to Bank" subtitle="Transfer available funds safely to your linked bank account">
+    <AppLayout title="Withdraw to Bank" subtitle="Simulate bank payout settlement via held-balance reservation (virtual demo funds)">
       <div className="grid-2" style={{ alignItems: "start" }}>
         <div className="card">
           <h3 style={{ margin: "0 0 14px" }}>Bank Payout</h3>
@@ -1190,7 +1197,7 @@ export const WithdrawPage: React.FC = () => {
                 value={selectedWallet?.id || ""}
                 onChange={(e) => {
                   setWalletId(e.target.value);
-                  if (result) { setIdemKey(newIdempotencyKey()); setResult(null); }
+                  if (result) { setIdemKey(rotateIdempotencyKey("withdraw")); setResult(null); }
                 }}
               >
                 {wallets.map((w) => (
@@ -1223,7 +1230,7 @@ export const WithdrawPage: React.FC = () => {
                 value={amount}
                 onChange={(e) => {
                   setAmount(e.target.value);
-                  if (result) { setIdemKey(newIdempotencyKey()); setResult(null); }
+                  if (result) { setIdemKey(rotateIdempotencyKey("withdraw")); setResult(null); }
                 }}
               />
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
@@ -1235,7 +1242,7 @@ export const WithdrawPage: React.FC = () => {
                     style={{ padding: "4px 10px", fontSize: 12 }}
                     onClick={() => {
                       setAmount(p);
-                      if (result) { setIdemKey(newIdempotencyKey()); setResult(null); }
+                      if (result) { setIdemKey(rotateIdempotencyKey("withdraw")); setResult(null); }
                     }}
                   >
                     {p}
@@ -1265,7 +1272,7 @@ export const WithdrawPage: React.FC = () => {
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => {
-                  setIdemKey(newIdempotencyKey());
+                  setIdemKey(rotateIdempotencyKey("withdraw"));
                   setResult(null);
                   setErr(null);
                 }}
@@ -1377,13 +1384,15 @@ export const MerchantsPage: React.FC = () => {
             amount_minor: parseMajorToMinorStrict(payAmount, payCurrency),
             currency: payCurrency,
           };
+      const merchKey = loadOrCreateIdempotencyKey("merchant-pay");
       const res = await apiRequest<Record<string, unknown>>("/merchant-payments", {
         method: "POST",
-        idempotencyKey: newIdempotencyKey(),
+        idempotencyKey: merchKey,
         stepUpToken: authOpts.stepUpToken,
         transactionPin: authOpts.transactionPin,
         body,
       });
+      rotateIdempotencyKey("merchant-pay");
       setMsg(`Paid ${String(res.amount_formatted)} to ${String(res.business_name)} (${String(res.reference)})`);
       load();
       await refreshAll();
@@ -1434,11 +1443,13 @@ export const MerchantsPage: React.FC = () => {
   const settleMerchant = async (merchantId: string, availMinor: number) => {
     if (availMinor <= 0) return;
     try {
+      const settleKey = loadOrCreateIdempotencyKey(`merchant-settle:${merchantId}`);
       const res = await apiRequest<Record<string, unknown>>(`/merchants/${merchantId}/settlements`, {
         method: "POST",
-        idempotencyKey: newIdempotencyKey(),
+        idempotencyKey: settleKey,
         body: { amount_minor: availMinor },
       });
+      rotateIdempotencyKey(`merchant-settle:${merchantId}`);
       setMsg(`Settled ${String(res.amount_formatted)} to bank clearing ref ${String(res.bank_reference)}`);
       load();
     } catch (e2) {

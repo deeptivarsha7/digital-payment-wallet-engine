@@ -3,6 +3,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { StatusBadge } from "../components/StatusBadge";
+import { loadOrCreateIdempotencyKey, rotateIdempotencyKey } from "../utils/idempotency";
 import {
   ApiError,
   apiRequest,
@@ -180,6 +181,17 @@ describe("StatusBadge explicit financial states", () => {
     expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "FAILED" }))).toContain("badge-danger");
     expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "EXECUTED" }))).toContain("badge-success");
     expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "VERIFIED" }))).toContain("badge-success");
+    expect(renderToStaticMarkup(React.createElement(StatusBadge, { status: "SIMULATED" }))).toContain("badge-info");
+  });
+
+  it("persists and explicitly rotates idempotency keys across session reloads", () => {
+    window.sessionStorage.clear();
+    const k1 = loadOrCreateIdempotencyKey("send-money");
+    const k2 = loadOrCreateIdempotencyKey("send-money");
+    expect(k2).toBe(k1);
+    const k3 = rotateIdempotencyKey("send-money");
+    expect(k3).not.toBe(k1);
+    expect(loadOrCreateIdempotencyKey("send-money")).toBe(k3);
   });
 });
 

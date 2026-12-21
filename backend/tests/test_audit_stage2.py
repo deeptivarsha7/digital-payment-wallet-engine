@@ -132,16 +132,23 @@ async def test_runtime_role_least_privilege_privileges(client: AsyncClient):
                     await app_db.execute(text(forbidden_sql))
                 await app_db.rollback()
 
-        # 3. `nexora_readonly` can query ledger tables but cannot insert or update
+        # 3. `nexora_readonly` can query ledger tables & non-secret metadata, but NOT auth secrets or writes
         async with ro_factory() as ro_db:
             cnt = (await ro_db.execute(text("SELECT COUNT(*) FROM ledger_entries"))).scalar_one()
             assert int(cnt) >= 2
-            with pytest.raises(DBAPIError):
-                await ro_db.execute(
-                    text("UPDATE users SET full_name = 'NoWrite' WHERE id = :uid"),
-                    {"uid": user_id},
-                )
-            await ro_db.rollback()
+            cred_ok = (await ro_db.execute(text("SELECT user_id, mfa_enabled FROM user_credentials LIMIT 1"))).first()
+            assert cred_ok is not None
+            sess_ok = (await ro_db.execute(text("SELECT id, device_name FROM user_sessions LIMIT 1"))).first()
+            assert sess_ok is not None
+            for ro_forbidden in (
+                "UPDATE users SET full_name = 'NoWrite'",
+                "SELECT password_hash FROM user_credentials",
+                "SELECT mfa_secret FROM user_credentials",
+                "SELECT refresh_token_hash FROM user_sessions",
+            ):
+                with pytest.raises(DBAPIError):
+                    await ro_db.execute(text(ro_forbidden))
+                await ro_db.rollback()
     finally:
         await app_engine.dispose()
         await ro_engine.dispose()

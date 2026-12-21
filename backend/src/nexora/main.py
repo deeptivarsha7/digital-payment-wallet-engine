@@ -317,7 +317,26 @@ def create_app() -> FastAPI:
                 content={"status": "unavailable", "database": "disconnected", "redis": "unknown"},
             )
         redis_status = await rate_limiter.get_health_status()
-        return {"status": "ready", "database": "connected", "redis": redis_status}
+        if settings.is_non_dev and settings.redis_enabled and redis_status != "connected":
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unavailable",
+                    "database": "connected",
+                    "redis": redis_status,
+                    "kafka_enabled": settings.kafka_enabled,
+                },
+            )
+        return {
+            "status": "ready",
+            "database": "connected",
+            "redis": redis_status,
+            "kafka_enabled": settings.kafka_enabled,
+            "worker_mode": "in_process" if settings.enable_background_workers else "external_workers",
+            "provider_mode": "simulator" if settings.is_provider_simulator_enabled else (
+                "live_configured" if settings.live_provider_configured else "live_unconfigured"
+            ),
+        }
 
     @app.get("/metrics", tags=["Health & Observability"])
     async def metrics(request: Request):
