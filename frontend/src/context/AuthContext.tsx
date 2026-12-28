@@ -1,6 +1,6 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { broadcastAuthEvent, useAuthSync } from "../hooks/useAuthSync";
-import { apiRequest, attemptTokenRefresh, clearSessionState, getAccessToken, setAccessToken } from "../services/api";
+import { ApiError, apiRequest, attemptTokenRefresh, clearSessionState, getAccessToken, setAccessToken } from "../services/api";
 import type { NotificationItem, UserProfile, Wallet } from "../types";
 
 export interface ToastMessage {
@@ -37,6 +37,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [realtimeVersion, setRealtimeVersion] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [loading, setLoading] = useState(true);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -51,33 +52,51 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const refreshAll = useCallback(async () => {
-    let token = getAccessToken();
-    if (!token) {
-      token = await attemptTokenRefresh();
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
     }
-    if (!token) {
-      setUser(null);
-      setWallets([]);
-      setNotifications([]);
-      setUnreadCount(0);
-      setLoading(false);
-      return;
-    }
+    const run = (async () => {
+      let token = getAccessToken();
+      if (!token) {
+        token = await attemptTokenRefresh();
+      }
+      if (!token) {
+        setUser(null);
+        setWallets([]);
+        setNotifications([]);
+        setUnreadCount(0);
+        setLoading(false);
+        return;
+      }
+      try {
+        const [me, wResp, nResp] = await Promise.all([
+          apiRequest<UserProfile>("/users/me"),
+          apiRequest<{ items: Wallet[] }>("/wallets"),
+          apiRequest<{ unread_count: number; items: NotificationItem[] }>("/notifications?limit=30"),
+        ]);
+        setUser(me);
+        setWallets(wResp.items);
+        setNotifications(nResp.items);
+        setUnreadCount(nResp.unread_count);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          clearSessionState();
+          setUser(null);
+          setWallets([]);
+          setNotifications([]);
+          setUnreadCount(0);
+        }
+      } finally {
+        setLoading(false);
+      }
+    })();
+    refreshInFlightRef.current = run;
     try {
-      const [me, wResp, nResp] = await Promise.all([
-        apiRequest<UserProfile>("/users/me"),
-        apiRequest<{ items: Wallet[] }>("/wallets"),
-        apiRequest<{ unread_count: number; items: NotificationItem[] }>("/notifications?limit=30"),
-      ]);
-      setUser(me);
-      setWallets(wResp.items);
-      setNotifications(nResp.items);
-      setUnreadCount(nResp.unread_count);
-    } catch {
-      clearSessionState();
-      setUser(null);
+      await run;
     } finally {
-      setLoading(false);
+      if (refreshInFlightRef.current === run) {
+        refreshInFlightRef.current = null;
+      }
     }
   }, []);
 

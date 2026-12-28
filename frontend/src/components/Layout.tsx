@@ -33,7 +33,14 @@ import { ToastStack } from "./ToastStack";
 import { apiRequest } from "../services/api";
 import { useAuth } from "../context/AuthContext";
 
-const ADMIN_ROLES = new Set(["SUPPORT_AGENT", "FINANCE_OPERATOR", "ADMIN", "SUPER_ADMIN"]);
+const ADMIN_ROLES = new Set([
+  "SUPPORT_AGENT",
+  "RISK_OFFICER",
+  "FINANCE_OPERATOR",
+  "APPROVER",
+  "ADMIN",
+  "SUPER_ADMIN",
+]);
 
 export const AppLayout: React.FC<{ title: string; subtitle?: string; children: React.ReactNode }> = ({
   title,

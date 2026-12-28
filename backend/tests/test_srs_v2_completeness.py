@@ -15,6 +15,7 @@ from nexora.core.enums import UserRole
 from nexora.core.metrics import OUTBOX_OLDEST_PENDING_AGE_SECONDS
 from nexora.modules.outbox.worker import ClaimedOutboxEvent, build_outbox_kafka_envelope, flush_outbox_batch
 from nexora.modules.provider_sim.service import build_signed_webhook
+from nexora.modules.reconciliation.service import run_reconciliation
 from nexora.modules.user.models import User
 from tests.conftest import fund_wallet_instant, register_and_login
 
@@ -383,6 +384,15 @@ async def test_srs_v2_contracts_withdrawal_cancel_and_dispute_evidence(client: A
         headers={"Authorization": f"Bearer {alice['access_token']}"},
     )
     assert wd_unk_cancel.status_code == 409
+
+    # Strict reconciliation treats customer-cancelled withdrawals and TIMEOUT pending withdrawals cleanly (0 discrepancies)
+    factory = get_session_factory()
+    async with factory() as rec_db:
+        recon_out = await run_reconciliation(rec_db, triggered_by_user_id=None, window_hours=24)
+        await rec_db.commit()
+    assert recon_out["open_discrepancies"] == 0
+    assert recon_out["status_mismatch_count"] == 0
+    assert recon_out["ledger_integrity"]["is_healthy"] is True
 
     # Bill split alias (/payment-requests/bill-splits)
     split = await client.post(

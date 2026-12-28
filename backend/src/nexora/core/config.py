@@ -89,7 +89,7 @@ class Settings(BaseSettings):
         ]
     )
     metrics_token: str | None = None
-    rate_limit_per_minute: int = 240
+    rate_limit_per_minute: int = 600
     auth_rate_limit_per_minute: int = 40
     rate_limit_fail_closed_auth: bool = True
     max_request_body_bytes: int = 2 * 1024 * 1024  # 2 MiB

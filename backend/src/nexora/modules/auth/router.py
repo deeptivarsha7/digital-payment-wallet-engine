@@ -545,7 +545,7 @@ async def issue_websocket_ticket(
     """Issue a short-lived, single-use WebSocket ticket so JWTs never appear in URL query strings."""
     settings = get_settings()
     await rate_limiter.check_and_increment(
-        f"auth:ws-ticket:{auth.user.id}", limit=20, window_seconds=60, fail_closed=True
+        f"auth:ws-ticket:{auth.user.id}", limit=60, window_seconds=60, fail_closed=True
     )
     ticket = await rate_limiter.issue_ws_ticket(
         user_id=str(auth.user.id),

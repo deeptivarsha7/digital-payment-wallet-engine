@@ -54,7 +54,15 @@ export const LoginPage: React.FC = () => {
         },
       });
       await loginWithSession(res.access_token, res.user);
-      navigate(res.user.role.includes("ADMIN") ? "/admin" : "/dashboard");
+      const isOpsRole = [
+        "SUPPORT_AGENT",
+        "RISK_OFFICER",
+        "FINANCE_OPERATOR",
+        "APPROVER",
+        "ADMIN",
+        "SUPER_ADMIN",
+      ].includes(res.user.role);
+      navigate(isOpsRole ? "/admin" : "/dashboard");
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.code === "MFA_REQUIRED") setMfaNeeded(true);

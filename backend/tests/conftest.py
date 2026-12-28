@@ -50,21 +50,33 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
-def _ensure_local_postgres_running() -> subprocess.Popen | None:
-    """Ensure local PostgreSQL 18 instance is running unless TEST_DATABASE_URL/CI is set."""
-    if os.getenv("CI") == "true" or os.getenv("TEST_DATABASE_URL"):
-        return None
+def _pg_bin_dir() -> str | None:
     import shutil
 
     custom_bin = os.getenv("NEXORA_PG_BIN")
     pg_exe = shutil.which("postgres")
     pg_bin = custom_bin or (os.path.dirname(pg_exe) if pg_exe else None) or r"C:\Program Files\PostgreSQL\18\bin"
-    pg_sock = os.path.join(tempfile.gettempdir(), "nexora_pg18_pytest")
+    if not os.path.exists(os.path.join(pg_bin, "postgres.exe" if os.name == "nt" else "postgres")):
+        return None
+    return pg_bin
+
+
+def _pg_pytest_dir() -> str:
+    return os.path.join(tempfile.gettempdir(), "nexora_pg18_pytest")
+
+
+def _ensure_local_postgres_running() -> subprocess.Popen | None:
+    """Ensure local PostgreSQL 18 instance is running unless TEST_DATABASE_URL/CI is set."""
+    if os.getenv("CI") == "true" or os.getenv("TEST_DATABASE_URL"):
+        return None
+
+    pg_bin = _pg_bin_dir()
+    if pg_bin is None:
+        return None
+    pg_sock = _pg_pytest_dir()
     os.makedirs(pg_sock, exist_ok=True)
     pg_dir = os.path.join(pg_sock, "pgdata")
     pg_log = os.path.join(pg_sock, "pg_pytest.log")
-    if not os.path.exists(os.path.join(pg_bin, "postgres.exe" if os.name == "nt" else "postgres")):
-        return None
 
     proc: subprocess.Popen | None = None
     if not _port_open("127.0.0.1", 55433):
@@ -144,11 +156,23 @@ async def prepare_database() -> AsyncGenerator[None, None]:
     finally:
         await dispose_database()
         if pg_proc is not None:
-            pg_proc.terminate()
-            try:
-                pg_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pg_proc.kill()
+            pg_bin = _pg_bin_dir()
+            pg_dir = os.path.join(_pg_pytest_dir(), "pgdata")
+            if pg_bin is not None:
+                pg_ctl = os.path.join(pg_bin, "pg_ctl.exe" if os.name == "nt" else "pg_ctl")
+                if os.path.exists(pg_ctl) and os.path.exists(pg_dir):
+                    subprocess.run(
+                        [pg_ctl, "-D", pg_dir, "stop", "-m", "fast"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                    )
+            if pg_proc.poll() is None:
+                pg_proc.terminate()
+                try:
+                    pg_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pg_proc.kill()
 
 
 @pytest_asyncio.fixture

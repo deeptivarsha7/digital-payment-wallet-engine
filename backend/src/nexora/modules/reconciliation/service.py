@@ -208,6 +208,15 @@ async def run_reconciliation(
                 (ptx.status == "SUCCEEDED" and itx.status == TransactionStatus.SUCCEEDED.value)
                 or (ptx.status == "FAILED" and itx.status == TransactionStatus.FAILED.value)
                 or (
+                    ptx.status == "FAILED"
+                    and ptx.failure_reason == "CUSTOMER_CANCELLED"
+                    and itx.status == TransactionStatus.CANCELLED.value
+                )
+                or (
+                    ptx.status == "UNKNOWN"
+                    and itx.status == TransactionStatus.UNKNOWN.value
+                )
+                or (
                     ptx.status == "PENDING"
                     and itx.status
                     in (
