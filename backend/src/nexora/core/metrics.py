@@ -73,6 +73,12 @@ WEBHOOK_EVENTS_TOTAL = Counter(
     ["status", "operation_type"],
 )
 
+WEBHOOK_KEY_SLOT_TOTAL = Counter(
+    "nexora_webhook_key_slot_total",
+    "Provider webhook signature verifications by secret key slot",
+    ["key_slot"],
+)
+
 WORKER_HEARTBEAT_TIMESTAMP = Gauge(
     "nexora_worker_heartbeat_unix_seconds",
     "Last recorded Unix timestamp heartbeat per background worker",

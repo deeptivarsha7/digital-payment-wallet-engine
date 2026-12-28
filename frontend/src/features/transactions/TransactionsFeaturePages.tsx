@@ -211,6 +211,8 @@ export const TransactionDetailPage: React.FC = () => {
   const [detail, setDetail] = useState<TransactionDetail | null>(null);
   const [disputeReason, setDisputeReason] = useState("UNAUTHORIZED_OR_ERROR");
   const [disputeDesc, setDisputeDesc] = useState("");
+  const [disputeEvidenceTitle, setDisputeEvidenceTitle] = useState("");
+  const [disputeEvidenceUrl, setDisputeEvidenceUrl] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -242,12 +244,27 @@ export const TransactionDetailPage: React.FC = () => {
     e.preventDefault();
     if (!detail) return;
     try {
+      const evidence = disputeEvidenceTitle.trim()
+        ? [
+            {
+              title: disputeEvidenceTitle.trim(),
+              attachment_url: disputeEvidenceUrl.trim() || null,
+            },
+          ]
+        : [];
       await apiRequest("/disputes", {
         method: "POST",
-        body: { transaction_id: detail.id, reason_code: disputeReason, description: disputeDesc },
+        body: {
+          transaction_id: detail.id,
+          reason_code: disputeReason,
+          description: disputeDesc,
+          evidence,
+        },
       });
       setMsg("Dispute raised and flagged for finance operations.");
       setDisputeDesc("");
+      setDisputeEvidenceTitle("");
+      setDisputeEvidenceUrl("");
       load();
     } catch (e2) {
       setErr(e2 instanceof ApiError ? e2.message : "Failed to raise dispute.");
@@ -399,6 +416,20 @@ export const TransactionDetailPage: React.FC = () => {
                   <option value="GOODS_NOT_RECEIVED">Merchant Goods/Service Not Delivered</option>
                 </select>
                 <textarea className="textarea" rows={3} required minLength={5} placeholder="Describe the issue..." value={disputeDesc} onChange={(e) => setDisputeDesc(e.target.value)} />
+                <div className="grid-2">
+                  <input
+                    className="input"
+                    placeholder="Optional evidence title (e.g. Receipt)"
+                    value={disputeEvidenceTitle}
+                    onChange={(e) => setDisputeEvidenceTitle(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    placeholder="https://... or /receipt/..."
+                    value={disputeEvidenceUrl}
+                    onChange={(e) => setDisputeEvidenceUrl(e.target.value)}
+                  />
+                </div>
                 <button className="btn btn-amber" type="submit">Submit Dispute</button>
               </form>
             </div>

@@ -1,4 +1,5 @@
 import json
+import logging
 import secrets
 import uuid
 from datetime import UTC, datetime
@@ -26,9 +27,13 @@ from nexora.core.exceptions import (
     StateTransitionError,
     ValidationError,
 )
-from nexora.core.metrics import WEBHOOK_EVENTS_TOTAL
+from nexora.core.metrics import WEBHOOK_EVENTS_TOTAL, WEBHOOK_KEY_SLOT_TOTAL
 from nexora.core.money import format_minor
-from nexora.core.security import sign_webhook_payload, verify_webhook_signature
+from nexora.core.security import (
+    sign_webhook_payload,
+    verify_webhook_signature,
+    verify_webhook_signature_with_key_slot,
+)
 from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.ledger.service import (
     LedgerLeg,
@@ -45,6 +50,8 @@ from nexora.modules.provider_sim.base import (
 )
 from nexora.modules.provider_sim.models import ProviderTransaction, WebhookEvent
 from nexora.modules.wallet.models import TransactionHold
+
+logger = logging.getLogger("nexora.provider_sim")
 
 
 class WebhookPayloadSchema(BaseModel):
@@ -152,7 +159,10 @@ async def process_verified_provider_webhook(
     signature_header: str | None,
 ) -> dict[str, Any]:
     """Verify HMAC signature, enforce strict payload schema, deduplicate provider_event_id, and settle safely."""
-    verify_webhook_signature(raw_body, timestamp_header, signature_header)
+    key_slot = verify_webhook_signature_with_key_slot(raw_body, timestamp_header, signature_header)
+    WEBHOOK_KEY_SLOT_TOTAL.labels(key_slot=key_slot).inc()
+    if key_slot == "PREVIOUS":
+        logger.warning("Provider webhook verified using PREVIOUS rotated webhook secret fallback.")
     try:
         raw_payload = json.loads(raw_body.decode("utf-8"))
         validated = WebhookPayloadSchema.model_validate(raw_payload)
@@ -207,6 +217,7 @@ async def process_verified_provider_webhook(
             "status": "DUPLICATE_IGNORED",
             "provider_event_id": provider_event_id,
             "provider_reference": provider_reference,
+            "key_slot": key_slot,
         }
 
     wh_row = await session.get(WebhookEvent, inserted)
@@ -306,6 +317,7 @@ async def process_verified_provider_webhook(
         "provider_event_id": provider_event_id,
         "transaction_id": str(tx.id),
         "transaction_status": tx.status,
+        "key_slot": key_slot,
     }
 
 

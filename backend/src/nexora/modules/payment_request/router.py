@@ -196,6 +196,7 @@ async def create_payment_request(
 
 
 @router.post("/split", status_code=201)
+@router.post("/bill-splits", status_code=201)
 async def create_bill_split(
     body: CreateBillSplitBody,
     idempotency_key: str = Header(..., alias="Idempotency-Key"),

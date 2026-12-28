@@ -17,7 +17,7 @@ class User(Base):
     __tablename__ = "users"
     __table_args__ = (
         CheckConstraint(
-            "role IN ('CUSTOMER','MERCHANT','SUPPORT_AGENT','FINANCE_OPERATOR','ADMIN','SUPER_ADMIN')",
+            "role IN ('CUSTOMER','MERCHANT','SUPPORT_AGENT','RISK_OFFICER','FINANCE_OPERATOR','APPROVER','ADMIN','SUPER_ADMIN')",
             name="chk_users_role",
         ),
         CheckConstraint(

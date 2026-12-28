@@ -1,5 +1,7 @@
 import csv
+import hashlib
 import io
+import secrets
 import uuid
 from datetime import UTC, datetime
 
@@ -33,6 +35,7 @@ from nexora.core.exceptions import (
     RiskRejectedError,
     ValidationError,
 )
+from nexora.core.logging import request_id_ctx
 from nexora.core.money import format_minor, validate_positive_minor
 from nexora.core.pagination import decode_cursor, encode_cursor
 from nexora.modules.admin.models import AdminApprovalRequest
@@ -336,7 +339,7 @@ async def admin_update_user_role(
 async def admin_update_user_kyc(
     user_id: uuid.UUID,
     body: UpdateUserKycBody,
-    auth: AuthContext = Depends(require_roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)),
+    auth: AuthContext = Depends(require_roles(UserRole.RISK_OFFICER, UserRole.ADMIN, UserRole.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
     _require_admin_step_up(auth)
@@ -365,10 +368,15 @@ async def admin_update_user_kyc(
 async def admin_update_wallet_status(
     wallet_id: uuid.UUID,
     body: UpdateWalletStatusBody,
-    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
+    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES, UserRole.RISK_OFFICER)),
     db: AsyncSession = Depends(get_db),
 ):
     _require_admin_step_up(auth)
+    if auth.role == UserRole.RISK_OFFICER and body.status == WalletStatus.ACTIVE:
+        raise AuthorizationError(
+            "PRIVILEGED_FINANCE_ROLE_REQUIRED",
+            "RISK_OFFICER cannot directly reactivate locked wallets; submit a WALLET_UNFREEZE Maker-Checker request.",
+        )
     wallet = await db.get(Wallet, wallet_id)
     if wallet is None:
         raise NotFoundError("WALLET_NOT_FOUND", "Wallet not found.")
@@ -696,7 +704,7 @@ async def admin_list_risk_assessments(
 async def admin_review_risk_assessment(
     assessment_id: uuid.UUID,
     body: ReviewRiskBody,
-    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
+    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES, UserRole.RISK_OFFICER)),
     db: AsyncSession = Depends(get_db),
 ):
     ra = await db.get(RiskAssessment, assessment_id)
@@ -737,6 +745,7 @@ async def admin_list_disputes(
                 "reason_code": d.reason_code,
                 "description": d.description,
                 "status": d.status,
+                "evidence_items": list(d.evidence_items or []),
                 "resolution_note": d.resolution_note,
                 "linked_refund_id": str(d.linked_refund_id) if d.linked_refund_id else None,
                 "created_at": d.created_at.isoformat(),
@@ -1150,9 +1159,12 @@ async def admin_list_approvals(
                 "payload": r.payload_json,
                 "reason": r.reason,
                 "requested_by_user_id": str(r.requested_by_user_id),
+                "maker_user_id": str(r.requested_by_user_id),
                 "approved_by_user_id": str(r.approved_by_user_id) if r.approved_by_user_id else None,
+                "checker_user_id": str(r.approved_by_user_id) if r.approved_by_user_id else None,
                 "status": r.status,
                 "decision_note": r.decision_note,
+                "requested_at": r.created_at.isoformat(),
                 "created_at": r.created_at.isoformat(),
                 "decided_at": r.decided_at.isoformat() if r.decided_at else None,
             }
@@ -1199,7 +1211,7 @@ async def admin_create_approval_request(
 async def admin_decide_approval(
     approval_id: uuid.UUID,
     body: DecideAdminApprovalBody,
-    auth: AuthContext = Depends(require_roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)),
+    auth: AuthContext = Depends(require_roles(UserRole.APPROVER, UserRole.ADMIN, UserRole.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
     """Checker approves or rejects a dual-control request created by a different admin."""
@@ -1223,18 +1235,24 @@ async def admin_decide_approval(
     if body.decision == "REJECT":
         req.status = AdminApprovalStatus.REJECTED.value
     else:
-        if req.action == "TRANSACTION_REVERSE":
+        if req.action in ("TRANSACTION_REVERSE", "HIGH_VALUE_REFUND"):
             tx = await db.get(LedgerTransaction, uuid.UUID(req.target_id))
             if tx is None:
                 raise NotFoundError("TRANSACTION_NOT_FOUND", "Transaction not found.")
             remaining = tx.amount_minor - tx.refunded_amount_minor
+            requested_amt = (
+                int(req.payload_json["amount_minor"])
+                if req.action == "HIGH_VALUE_REFUND" and req.payload_json.get("amount_minor") is not None
+                else remaining
+            )
             _, exec_result = await execute_refund(
                 db,
                 actor=auth.user,
-                idempotency_key=f"maker-checker-rev-{req.id}",
+                idempotency_key=f"maker-checker-{req.action.lower()}-{req.id}",
                 original_transaction_id=tx.id,
-                amount_minor=remaining,
+                amount_minor=requested_amt,
                 reason=f"{req.reason} (Dual-approved: {req.decision_note})",
+                allow_approver_execution=True,
             )
         elif req.action == "WALLET_LIMITS_UPDATE":
             w = await db.get(Wallet, uuid.UUID(req.target_id))
@@ -1347,8 +1365,31 @@ async def admin_decide_approval(
                 actor_role=auth.user.role,
             )
             exec_result = serialize_fee_policy(pol)
+        elif req.action == "PROVIDER_SECRET_ROTATE":
+            if auth.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.APPROVER):
+                raise AuthorizationError("CHECKER_ROLE_REQUIRED", "Authorized Checker required for webhook secret rotation.")
+            settings = get_settings()
+            candidate = req.payload_json.get("new_secret")
+            if candidate is not None:
+                new_secret = str(candidate).strip()
+                if len(new_secret) < 32:
+                    raise ValidationError("WEAK_WEBHOOK_SECRET", "Rotated provider webhook secret must be at least 32 characters.")
+            else:
+                new_secret = secrets.token_urlsafe(40)
+            prev_secret = settings.provider_webhook_secret
+            prev_fp = hashlib.sha256(prev_secret.encode("utf-8")).hexdigest()[:12]
+            new_fp = hashlib.sha256(new_secret.encode("utf-8")).hexdigest()[:12]
+            settings.provider_webhook_previous_secret = prev_secret
+            settings.provider_webhook_secret = new_secret
+            exec_result = {
+                "rotated": True,
+                "previous_key_fingerprint": prev_fp,
+                "new_key_fingerprint": new_fp,
+                "dual_window_active": True,
+            }
         req.status = AdminApprovalStatus.EXECUTED.value
 
+    corr_id = request_id_ctx.get("-")
     await record_audit_log(
         db,
         actor_user_id=auth.user.id,
@@ -1357,11 +1398,33 @@ async def admin_decide_approval(
         target_type="ADMIN_APPROVAL",
         target_id=str(req.id),
         reason=req.decision_note,
-        new_state={"action": req.action, "status": req.status},
+        previous_state={"status": AdminApprovalStatus.PENDING.value},
+        new_state={
+            "approval_id": str(req.id),
+            "action": req.action,
+            "status": req.status,
+            "maker_user_id": str(req.requested_by_user_id),
+            "checker_user_id": str(auth.user.id),
+            "requested_at": req.created_at.isoformat(),
+            "decided_at": now.isoformat(),
+            "maker_reason": req.reason,
+            "decision_note": req.decision_note,
+            "correlation_id": corr_id,
+            "execution_result": exec_result,
+        },
         ip_address=auth.ip_address,
     )
     await db.commit()
-    return {"id": str(req.id), "status": req.status, "result": exec_result}
+    return {
+        "id": str(req.id),
+        "status": req.status,
+        "maker_user_id": str(req.requested_by_user_id),
+        "checker_user_id": str(auth.user.id),
+        "requested_at": req.created_at.isoformat(),
+        "decided_at": now.isoformat(),
+        "correlation_id": corr_id,
+        "result": exec_result,
+    }
 
 
 @router.get("/fee-policies")

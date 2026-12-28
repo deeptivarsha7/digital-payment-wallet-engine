@@ -17,7 +17,7 @@ class AdminApprovalRequest(Base):
     __tablename__ = "admin_approval_requests"
     __table_args__ = (
         CheckConstraint(
-            "action IN ('TRANSACTION_REVERSE','WALLET_LIMITS_UPDATE','ROLE_CHANGE','MANUAL_ADJUSTMENT','WALLET_UNFREEZE','FEE_POLICY_UPDATE','CONFIG_ROLLBACK')",
+            "action IN ('TRANSACTION_REVERSE','HIGH_VALUE_REFUND','WALLET_LIMITS_UPDATE','ROLE_CHANGE','MANUAL_ADJUSTMENT','WALLET_UNFREEZE','FEE_POLICY_UPDATE','CONFIG_ROLLBACK','PROVIDER_SECRET_ROTATE')",
             name="chk_admin_approval_action",
         ),
         CheckConstraint(

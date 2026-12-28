@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.database import get_db, get_session_factory, run_with_deadlock_retry
 from nexora.core.enums import (
     ADMIN_ROLES,
+    PRIVILEGED_FINANCE_ROLES,
     EntryType,
     LedgerAccountType,
     SpendingCategory,
@@ -441,7 +442,7 @@ async def rotate_merchant_webhook_secret(
     merchant = await db.get(Merchant, merchant_id)
     if merchant is None:
         raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
-    if merchant.owner_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
+    if merchant.owner_user_id != auth.user.id and auth.role not in PRIVILEGED_FINANCE_ROLES:
         raise AuthorizationError("FORBIDDEN", "Not authorized to rotate webhook secret for this merchant.")
 
     raw_secret = f"whsec_{secrets.token_hex(24)}"

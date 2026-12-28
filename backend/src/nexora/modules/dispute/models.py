@@ -1,8 +1,9 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from nexora.core.database import Base
@@ -36,6 +37,7 @@ class Dispute(Base):
     reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
     description: Mapped[str] = mapped_column(String(1000), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default=DisputeStatus.OPEN.value)
+    evidence_items: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
     resolution_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     resolved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=True

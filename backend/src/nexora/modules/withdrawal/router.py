@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from nexora.core.config import get_settings
 from nexora.core.database import get_session_factory, run_with_deadlock_retry
@@ -18,7 +18,14 @@ from nexora.core.enums import (
     TransactionStatus,
     TransactionType,
 )
-from nexora.core.exceptions import AuthorizationError, NotFoundError, ValidationError
+from nexora.core.exceptions import (
+    AuthorizationError,
+    ConflictError,
+    LedgerInvariantError,
+    NotFoundError,
+    StateTransitionError,
+    ValidationError,
+)
 from nexora.core.money import (
     StrictMoneyMinor,
     format_minor,
@@ -26,16 +33,20 @@ from nexora.core.money import (
     validate_currency,
 )
 from nexora.core.rate_limit import rate_limiter
-from nexora.modules.auth.dependencies import AuthContext
+from nexora.modules.audit.service import record_audit_log
+from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
 from nexora.modules.funding.models import PaymentMethod
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
+from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.ledger.service import (
     LedgerLeg,
+    OutboxEventSpec,
     get_wallet_accounts,
     post_double_entry_transaction,
 )
 from nexora.modules.provider_sim.jobs import enqueue_scheduled_job
+from nexora.modules.provider_sim.models import ProviderTransaction, ScheduledJob
 from nexora.modules.provider_sim.service import (
     build_signed_webhook,
     generate_provider_ref,
@@ -295,6 +306,195 @@ async def initiate_withdrawal(
                     )
                 await session.commit()
                 return 201, resp
+            except Exception:
+                await session.rollback()
+                raise
+
+    status_code, payload = await run_with_deadlock_retry(_run)
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+@router.post("/{withdrawal_id}/cancel")
+async def cancel_pending_withdrawal(
+    withdrawal_id: uuid.UUID,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    """Cancel an unsubmitted/pending withdrawal and atomically release held wallet balance back to available."""
+    factory = get_session_factory()
+
+    async def _run() -> tuple[int, dict]:
+        async with factory() as session:
+            try:
+                idem_record_id: uuid.UUID | None = None
+                if idempotency_key:
+                    idem = await acquire_idempotency(
+                        session,
+                        user_id=auth.user.id,
+                        operation="WITHDRAWAL_CANCEL",
+                        idempotency_key=idempotency_key,
+                        payload={"withdrawal_id": str(withdrawal_id)},
+                    )
+                    if not idem.is_new and idem.replay_body is not None:
+                        return idem.replay_status_code or 200, {**idem.replay_body, "idempotent_replay": True}
+                    idem_record_id = idem.record.id
+
+                tx = (
+                    await session.execute(
+                        select(LedgerTransaction)
+                        .where(
+                            LedgerTransaction.id == withdrawal_id,
+                            LedgerTransaction.tx_type == TransactionType.WITHDRAWAL.value,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if tx is None:
+                    raise NotFoundError("WITHDRAWAL_NOT_FOUND", "Withdrawal transaction not found.")
+                if tx.initiator_user_id != auth.user.id:
+                    raise AuthorizationError("FORBIDDEN", "Not authorized to cancel this withdrawal.")
+                if tx.status == TransactionStatus.CANCELLED.value:
+                    hold = (
+                        await session.execute(
+                            select(TransactionHold).where(TransactionHold.transaction_id == tx.id)
+                        )
+                    ).scalar_one_or_none()
+                    resp = {
+                        "transaction_id": str(tx.id),
+                        "reference": tx.reference,
+                        "status": tx.status,
+                        "hold_id": str(hold.id) if hold else None,
+                        "hold_status": hold.status if hold else HoldStatus.RELEASED.value,
+                        "wallet_id": str(tx.source_wallet_id) if tx.source_wallet_id else None,
+                        "currency": tx.currency,
+                        "amount_minor": tx.amount_minor,
+                        "amount_formatted": format_minor(tx.amount_minor, tx.currency),
+                        "idempotent_replay": True,
+                    }
+                    if idem_record_id is not None:
+                        await complete_idempotency(
+                            session, record_id=idem_record_id, resource_id=tx.id, status_code=200, response_body=resp
+                        )
+                        await session.commit()
+                    return 200, resp
+
+                if tx.status == TransactionStatus.UNKNOWN.value:
+                    raise ConflictError(
+                        "WITHDRAWAL_CANCEL_FORBIDDEN_UNKNOWN",
+                        "Cannot cancel a withdrawal while external bank status is UNKNOWN; run status sync or reconciliation first.",
+                    )
+                if tx.status not in (TransactionStatus.CREATED.value, TransactionStatus.PENDING.value):
+                    raise StateTransitionError(tx.status, TransactionStatus.CANCELLED.value)
+                if tx.source_wallet_id is None:
+                    raise LedgerInvariantError("Withdrawal transaction missing source_wallet_id.")
+
+                hold = (
+                    await session.execute(
+                        select(TransactionHold)
+                        .where(TransactionHold.transaction_id == tx.id)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if hold is None or hold.status != HoldStatus.ACTIVE.value:
+                    raise ConflictError("WITHDRAWAL_HOLD_NOT_ACTIVE", "Withdrawal hold is no longer active.")
+
+                src_avail, src_held = await get_wallet_accounts(session, tx.source_wallet_id)
+                await post_double_entry_transaction(
+                    session,
+                    tx_type=TransactionType.WITHDRAWAL,
+                    status=TransactionStatus.CANCELLED,
+                    currency=tx.currency,
+                    amount_minor=tx.amount_minor,
+                    legs=[
+                        LedgerLeg(
+                            account_id=src_held.id,
+                            entry_type=EntryType.DEBIT,
+                            amount_minor=tx.amount_minor,
+                            description=f"Release cancelled withdrawal hold {tx.external_reference or tx.reference}",
+                        ),
+                        LedgerLeg(
+                            account_id=src_avail.id,
+                            entry_type=EntryType.CREDIT,
+                            amount_minor=tx.amount_minor,
+                            description=f"Funds restored on customer cancellation {tx.external_reference or tx.reference}",
+                        ),
+                    ],
+                    initiator_user_id=tx.initiator_user_id,
+                    source_wallet_id=tx.source_wallet_id,
+                    existing_transaction=tx,
+                    actor_id=auth.user.id,
+                    transition_reason="Customer cancelled pending withdrawal; hold released",
+                    outbox_spec=OutboxEventSpec(
+                        aggregate_type="WITHDRAWAL",
+                        event_type="WITHDRAWAL_FAILED",
+                        topic="nexora.events.withdrawals",
+                        partition_key=str(tx.source_wallet_id),
+                        payload={
+                            "user_id": str(tx.initiator_user_id),
+                            "wallet_id": str(tx.source_wallet_id),
+                            "reference": tx.reference,
+                            "amount_formatted": format_minor(tx.amount_minor, tx.currency),
+                            "reason": "Cancelled by customer prior to bank settlement",
+                        },
+                    ),
+                )
+                hold.status = HoldStatus.RELEASED.value
+                hold.updated_at = datetime.now(UTC)
+
+                if tx.external_reference:
+                    ptx = (
+                        await session.execute(
+                            select(ProviderTransaction)
+                            .where(ProviderTransaction.provider_reference == tx.external_reference)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if ptx is not None and ptx.status == "PENDING":
+                        ptx.status = "FAILED"
+                        ptx.failure_reason = "CUSTOMER_CANCELLED"
+                    await session.execute(
+                        update(ScheduledJob)
+                        .where(
+                            ScheduledJob.aggregate_id == tx.external_reference,
+                            ScheduledJob.status == "PENDING",
+                        )
+                        .values(
+                            status="FAILED",
+                            last_error="CUSTOMER_CANCELLED",
+                            completed_at=datetime.now(UTC),
+                        )
+                    )
+
+                await record_audit_log(
+                    session,
+                    actor_user_id=auth.user.id,
+                    actor_role=auth.user.role,
+                    action="WITHDRAWAL_CANCELLED",
+                    target_type="WITHDRAWAL",
+                    target_id=str(tx.id),
+                    reason="Customer cancelled pending withdrawal",
+                    new_state={"reference": tx.reference, "hold_status": hold.status},
+                    ip_address=auth.ip_address,
+                )
+
+                resp = {
+                    "transaction_id": str(tx.id),
+                    "reference": tx.reference,
+                    "status": tx.status,
+                    "hold_id": str(hold.id),
+                    "hold_status": hold.status,
+                    "wallet_id": str(tx.source_wallet_id),
+                    "currency": tx.currency,
+                    "amount_minor": tx.amount_minor,
+                    "amount_formatted": format_minor(tx.amount_minor, tx.currency),
+                    "idempotent_replay": False,
+                }
+                if idem_record_id is not None:
+                    await complete_idempotency(
+                        session, record_id=idem_record_id, resource_id=tx.id, status_code=200, response_body=resp
+                    )
+                await session.commit()
+                return 200, resp
             except Exception:
                 await session.rollback()
                 raise

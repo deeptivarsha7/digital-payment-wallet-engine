@@ -134,6 +134,7 @@ async def build_transaction_detail(
             "reference": d.reference,
             "reason_code": d.reason_code,
             "status": d.status,
+            "evidence_items": list(d.evidence_items or []),
             "created_at": d.created_at.isoformat(),
         }
         for d in dsp_res.scalars().all()

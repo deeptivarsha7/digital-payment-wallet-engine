@@ -145,7 +145,7 @@ def validate_posting_template(
                     "WITHDRAWAL CAPTURE must debit source WALLET_HELD and credit SYSTEM_EXTERNAL_WITHDRAWAL."
                 )
             return PostingPhase.CAPTURE
-        if status == TransactionStatus.FAILED:
+        if status in (TransactionStatus.FAILED, TransactionStatus.CANCELLED):
             if any(
                 acct.account_type != LedgerAccountType.WALLET_HELD.value or acct.wallet_id != source_wallet_id
                 for acct, _ in debit_legs

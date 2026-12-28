@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.config import get_settings
 from nexora.core.database import get_db
 from nexora.core.enums import (
+    ADMIN_ROLES,
     KycTier,
     PaymentMethodType,
     ProviderSimMode,
@@ -44,6 +45,7 @@ from nexora.modules.user.models import User
 from nexora.modules.wallet.service import get_default_wallet_for_user, get_owned_wallet
 
 router = APIRouter(prefix="/funding", tags=["Funding & Payment Methods"])
+funding_intents_router = APIRouter(prefix="/funding-intents", tags=["Funding & Payment Methods"])
 
 
 class CreatePaymentMethodRequest(BaseModel):
@@ -398,3 +400,49 @@ async def initiate_funding(
 
     await db.commit()
     return JSONResponse(status_code=201, content=resp)
+
+
+async def _get_funding_intent_detail(
+    transaction_id: uuid.UUID,
+    auth: AuthContext,
+    db: AsyncSession,
+) -> dict:
+    tx = await db.get(LedgerTransaction, transaction_id)
+    if tx is None or tx.tx_type != TransactionType.FUNDING.value:
+        raise NotFoundError("FUNDING_INTENT_NOT_FOUND", "Funding transaction not found.")
+    if tx.initiator_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
+        raise AuthorizationError("FORBIDDEN", "Not authorized to inspect this funding transaction.")
+    return {
+        "transaction_id": str(tx.id),
+        "reference": tx.reference,
+        "provider_reference": tx.external_reference,
+        "wallet_id": str(tx.destination_wallet_id) if tx.destination_wallet_id else None,
+        "currency": tx.currency,
+        "amount_minor": tx.amount_minor,
+        "amount_formatted": format_minor(tx.amount_minor, tx.currency),
+        "status": tx.status,
+        "method_type": (tx.metadata_json or {}).get("method_type"),
+        "method_label": (tx.metadata_json or {}).get("method_label"),
+        "created_at": tx.created_at.isoformat(),
+        "completed_at": tx.completed_at.isoformat() if tx.completed_at else None,
+    }
+
+
+@router.get("/{transaction_id}")
+async def get_funding_status(
+    transaction_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetch funding intent status by transaction UUID."""
+    return await _get_funding_intent_detail(transaction_id, auth, db)
+
+
+@funding_intents_router.get("/{transaction_id}")
+async def get_funding_intent(
+    transaction_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """SRS contract alias for inspecting a funding intent by transaction UUID."""
+    return await _get_funding_intent_detail(transaction_id, auth, db)

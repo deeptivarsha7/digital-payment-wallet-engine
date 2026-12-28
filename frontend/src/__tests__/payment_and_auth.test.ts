@@ -2,6 +2,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AUTH_SYNC_CHANNEL_NAME, broadcastAuthEvent } from "../hooks/useAuthSync";
 import { StatusBadge } from "../components/StatusBadge";
 import { loadOrCreateIdempotencyKey, rotateIdempotencyKey } from "../utils/idempotency";
 import {
@@ -228,5 +229,23 @@ describe("QR code generation library compatibility", () => {
     });
     const [, init] = fetchMock.mock.calls[0];
     expect((init.headers as Record<string, string>)["X-Transaction-PIN"]).toBe("492817");
+  });
+
+  it("publishes cross-tab logout and session events via BroadcastChannel when available", () => {
+    const postSpy = vi.fn();
+    const closeSpy = vi.fn();
+    class MockBroadcastChannel {
+      name: string;
+      constructor(name: string) {
+        this.name = name;
+      }
+      postMessage = postSpy;
+      close = closeSpy;
+    }
+    vi.stubGlobal("BroadcastChannel", MockBroadcastChannel);
+    broadcastAuthEvent("LOGOUT");
+    expect(postSpy).toHaveBeenCalledWith(expect.objectContaining({ type: "LOGOUT" }));
+    expect(closeSpy).toHaveBeenCalled();
+    expect(AUTH_SYNC_CHANNEL_NAME).toBe("nexora-auth-sync");
   });
 });

@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { broadcastAuthEvent, useAuthSync } from "../hooks/useAuthSync";
 import { apiRequest, attemptTokenRefresh, clearSessionState, getAccessToken, setAccessToken } from "../services/api";
 import type { NotificationItem, UserProfile, Wallet } from "../types";
 
@@ -83,6 +84,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  useAuthSync({
+    onRemoteLogout: () => {
+      clearSessionState();
+      setUser(null);
+      setWallets([]);
+      setNotifications([]);
+      setUnreadCount(0);
+    },
+    onRemoteSessionUpdated: () => {
+      void refreshAll();
+    },
+  });
 
   const activeUserId = user?.id || null;
 
@@ -171,6 +185,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAccessToken(access);
     setUser(profile);
     setLoading(false);
+    broadcastAuthEvent("SESSION_UPDATED");
     await refreshAll();
   };
 
@@ -185,6 +200,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setWallets([]);
     setNotifications([]);
     setUnreadCount(0);
+    broadcastAuthEvent("LOGOUT");
   };
 
   return (

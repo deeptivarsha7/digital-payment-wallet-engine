@@ -41,6 +41,27 @@ class ClaimedOutboxEvent:
     partition_key: str
     payload: dict[str, Any]
     retry_count: int
+    created_at: datetime | None = None
+
+
+def build_outbox_kafka_envelope(event: OutboxEvent | ClaimedOutboxEvent) -> dict[str, Any]:
+    """Build standardized Kafka JSON envelope with occurred_at, schema_version, and data/payload fields."""
+    created_at = getattr(event, "created_at", None)
+    occurred_at = created_at.isoformat() if isinstance(created_at, datetime) else datetime.now(UTC).isoformat()
+    version = getattr(event, "event_version", 1)
+    corr_id = event.payload.get("request_id") if isinstance(event.payload, dict) else None
+    return {
+        "event_id": str(event.id),
+        "event_version": version,
+        "schema_version": version,
+        "occurred_at": occurred_at,
+        "correlation_id": corr_id,
+        "event_type": event.event_type,
+        "aggregate_type": event.aggregate_type,
+        "aggregate_id": event.aggregate_id,
+        "data": event.payload,
+        "payload": event.payload,
+    }
 
 
 class OutboxDispatcher:
@@ -84,19 +105,7 @@ class OutboxDispatcher:
                 await self.start()
             if self._kafka_producer is None:
                 raise ConnectionError("Kafka broker unreachable")
-            value = json.dumps(
-                {
-                    "event_id": str(event.id),
-                    "event_version": getattr(event, "event_version", 1),
-                    "schema_version": getattr(event, "event_version", 1),
-                    "correlation_id": event.payload.get("request_id") if isinstance(event.payload, dict) else None,
-                    "event_type": event.event_type,
-                    "aggregate_type": event.aggregate_type,
-                    "aggregate_id": event.aggregate_id,
-                    "payload": event.payload,
-                },
-                default=str,
-            ).encode("utf-8")
+            value = json.dumps(build_outbox_kafka_envelope(event), default=str).encode("utf-8")
             await self._kafka_producer.send_and_wait(
                 event.topic,
                 value=value,
@@ -374,6 +383,7 @@ async def flush_outbox_batch(limit: int = 50, worker_id: str | None = None) -> d
                     partition_key=ev.partition_key,
                     payload=dict(ev.payload),
                     retry_count=ev.retry_count,
+                    created_at=ev.created_at,
                 )
             )
         await session.commit()

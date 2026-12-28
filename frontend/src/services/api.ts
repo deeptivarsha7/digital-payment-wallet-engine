@@ -1,3 +1,5 @@
+import { broadcastAuthEvent } from "../hooks/useAuthSync";
+
 const API_BASE = "/api/v1";
 
 export class ApiError extends Error {
@@ -72,6 +74,7 @@ async function executeRefreshCall(): Promise<string | null> {
     }
     const data = await resp.json();
     setAccessToken(data.access_token as string);
+    broadcastAuthEvent("SESSION_UPDATED");
     return data.access_token as string;
   } catch {
     return null;

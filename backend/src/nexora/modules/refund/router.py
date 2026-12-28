@@ -23,10 +23,17 @@ from nexora.modules.user.models import User
 from nexora.modules.wallet.models import Wallet
 
 router = APIRouter(prefix="/refunds", tags=["Refunds"])
+payments_router = APIRouter(prefix="/payments", tags=["Refunds"])
 
 
 class CreateRefundRequest(BaseModel):
     original_transaction_id: uuid.UUID
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
+    reason: str = Field(min_length=3, max_length=255)
+
+
+class CreatePaymentRefundAliasRequest(BaseModel):
     amount_minor: StrictMoneyMinor | None = None
     amount: str | None = Field(default=None, min_length=1, max_length=32)
     reason: str = Field(min_length=3, max_length=255)
@@ -81,12 +88,15 @@ async def list_refunds(
     }
 
 
-@router.post("", status_code=201)
-async def create_refund(
-    body: CreateRefundRequest,
-    idempotency_key: str = Header(..., alias="Idempotency-Key"),
-    auth: AuthContext = Depends(get_current_auth),
-):
+async def _handle_refund_creation(
+    *,
+    original_transaction_id: uuid.UUID,
+    amount_minor: int | None,
+    amount: str | None,
+    reason: str,
+    idempotency_key: str,
+    auth: AuthContext,
+) -> JSONResponse:
     factory = get_session_factory()
 
     async def _run() -> tuple[int, dict]:
@@ -95,22 +105,22 @@ async def create_refund(
                 actor = await session.get(User, auth.user.id)
                 if actor is None:
                     raise AuthorizationError("USER_NOT_FOUND", "Authenticated user not found.")
-                if body.amount is not None:
-                    orig = await session.get(LedgerTransaction, body.original_transaction_id)
+                if amount is not None:
+                    orig = await session.get(LedgerTransaction, original_transaction_id)
                     if orig is None:
                         raise NotFoundError("TRANSACTION_NOT_FOUND", "Original transaction not found.")
-                    resolved_minor = resolve_minor_from_input(body.amount_minor, body.amount, orig.currency)
-                elif body.amount_minor is not None:
-                    resolved_minor = validate_positive_minor(body.amount_minor)
+                    resolved_minor = resolve_minor_from_input(amount_minor, amount, orig.currency)
+                elif amount_minor is not None:
+                    resolved_minor = validate_positive_minor(amount_minor)
                 else:
                     resolved_minor = resolve_minor_from_input(None, None, "INR")
                 code, payload = await execute_refund(
                     session,
                     actor=actor,
                     idempotency_key=idempotency_key,
-                    original_transaction_id=body.original_transaction_id,
+                    original_transaction_id=original_transaction_id,
                     amount_minor=resolved_minor,
-                    reason=body.reason,
+                    reason=reason,
                 )
                 await session.commit()
                 return code, payload
@@ -120,3 +130,37 @@ async def create_refund(
 
     status_code, payload = await run_with_deadlock_retry(_run)
     return JSONResponse(status_code=status_code, content=payload)
+
+
+@router.post("", status_code=201)
+async def create_refund(
+    body: CreateRefundRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    return await _handle_refund_creation(
+        original_transaction_id=body.original_transaction_id,
+        amount_minor=body.amount_minor,
+        amount=body.amount,
+        reason=body.reason,
+        idempotency_key=idempotency_key,
+        auth=auth,
+    )
+
+
+@payments_router.post("/{transaction_id}/refunds", status_code=201)
+async def create_payment_refund_alias(
+    transaction_id: uuid.UUID,
+    body: CreatePaymentRefundAliasRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    """SRS contract alias for creating a full or partial refund against a payment/transfer."""
+    return await _handle_refund_creation(
+        original_transaction_id=transaction_id,
+        amount_minor=body.amount_minor,
+        amount=body.amount,
+        reason=body.reason,
+        idempotency_key=idempotency_key,
+        auth=auth,
+    )

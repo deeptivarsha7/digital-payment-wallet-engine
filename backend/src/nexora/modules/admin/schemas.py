@@ -31,7 +31,7 @@ class UpdateUserKycBody(BaseModel):
 
 class CreateAdminApprovalBody(BaseModel):
     action: str = Field(
-        pattern="^(TRANSACTION_REVERSE|WALLET_LIMITS_UPDATE|ROLE_CHANGE|MANUAL_ADJUSTMENT|WALLET_UNFREEZE|FEE_POLICY_UPDATE|CONFIG_ROLLBACK)$"
+        pattern="^(TRANSACTION_REVERSE|HIGH_VALUE_REFUND|WALLET_LIMITS_UPDATE|ROLE_CHANGE|MANUAL_ADJUSTMENT|WALLET_UNFREEZE|FEE_POLICY_UPDATE|CONFIG_ROLLBACK|PROVIDER_SECRET_ROTATE)$"
     )
     target_type: str = Field(min_length=2, max_length=32)
     target_id: str = Field(min_length=4, max_length=128)

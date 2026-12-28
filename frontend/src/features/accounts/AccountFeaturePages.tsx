@@ -279,32 +279,101 @@ export const RecurringPage: React.FC = () => {
 
 export const DisputesPage: React.FC = () => {
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
-  useEffect(() => {
+  const [evidenceTitle, setEvidenceTitle] = useState<Record<string, string>>({});
+  const [evidenceUrl, setEvidenceUrl] = useState<Record<string, string>>({});
+  const [err, setErr] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const loadDisputes = () => {
     apiRequest<{ items: Array<Record<string, unknown>> }>("/disputes")
       .then((r) => setItems(r.items))
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadDisputes();
   }, []);
+
+  const attachEvidence = async (disputeId: string) => {
+    setErr(null);
+    setMsg(null);
+    const title = (evidenceTitle[disputeId] || "").trim();
+    if (title.length < 2) {
+      setErr("Enter an evidence title (at least 2 characters).");
+      return;
+    }
+    try {
+      await apiRequest(`/disputes/${disputeId}/evidence`, {
+        method: "POST",
+        body: {
+          title,
+          attachment_url: (evidenceUrl[disputeId] || "").trim() || null,
+        },
+      });
+      setEvidenceTitle((p) => ({ ...p, [disputeId]: "" }));
+      setEvidenceUrl((p) => ({ ...p, [disputeId]: "" }));
+      setMsg("Supporting evidence attached to dispute record.");
+      loadDisputes();
+    } catch (e2) {
+      setErr(e2 instanceof ApiError ? e2.message : "Could not attach dispute evidence.");
+    }
+  };
+
   return (
-    <AppLayout title="Help & Transaction Disputes" subtitle="Track disputes raised against payments or withdrawals">
+    <AppLayout title="Help & Transaction Disputes" subtitle="Track disputes raised against payments or withdrawals and attach evidence">
       <div className="card">
+        {err && <div className="alert alert-error">{err}</div>}
+        {msg && <div className="alert alert-success">{msg}</div>}
         <p style={{ color: "var(--text-secondary)", fontSize: 13.5, marginTop: 0 }}>
           To raise a new dispute, open any transaction in <Link to="/transactions" style={{ color: "var(--text-accent)", textDecoration: "underline", fontWeight: 600 }}>Ledger & Statements</Link> and submit the dispute form.
         </p>
         <div className="table-wrap">
           <table className="table">
             <thead>
-              <tr><th>Reference</th><th>Reason</th><th>Description</th><th>Status</th><th>Resolution Note</th></tr>
+              <tr><th>Reference</th><th>Reason & Evidence</th><th>Description</th><th>Status</th><th>Resolution Note</th></tr>
             </thead>
             <tbody>
-              {items.map((d) => (
-                <tr key={String(d.id)}>
-                  <td className="mono" style={{ color: "var(--text-accent)", fontWeight: 600 }}>{String(d.reference)}</td>
-                  <td>{String(d.reason_code)}</td>
-                  <td>{String(d.description)}</td>
-                  <td><StatusBadge status={String(d.status)} /></td>
-                  <td>{String(d.resolution_note || "-")}</td>
-                </tr>
-              ))}
+              {items.map((d) => {
+                const did = String(d.id);
+                const st = String(d.status);
+                const evItems = (d.evidence_items as Array<Record<string, unknown>>) || [];
+                const canAttach = st === "OPEN" || st === "UNDER_REVIEW";
+                return (
+                  <tr key={did}>
+                    <td className="mono" style={{ color: "var(--text-accent)", fontWeight: 600 }}>{String(d.reference)}</td>
+                    <td>
+                      <div>{String(d.reason_code)}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
+                        Evidence attachments: {evItems.length}
+                      </div>
+                      {canAttach && (
+                        <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                          <input
+                            className="input"
+                            style={{ width: 140, padding: "4px 8px", fontSize: 11.5 }}
+                            placeholder="Evidence title"
+                            value={evidenceTitle[did] || ""}
+                            onChange={(e) => setEvidenceTitle((p) => ({ ...p, [did]: e.target.value }))}
+                          />
+                          <input
+                            className="input"
+                            style={{ width: 160, padding: "4px 8px", fontSize: 11.5 }}
+                            placeholder="https://... or /receipt/..."
+                            value={evidenceUrl[did] || ""}
+                            onChange={(e) => setEvidenceUrl((p) => ({ ...p, [did]: e.target.value }))}
+                          />
+                          <button type="button" className="btn btn-secondary" style={{ padding: "4px 8px", fontSize: 11.5 }} onClick={() => attachEvidence(did)}>
+                            Attach
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                    <td>{String(d.description)}</td>
+                    <td><StatusBadge status={st} /></td>
+                    <td>{String(d.resolution_note || "-")}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

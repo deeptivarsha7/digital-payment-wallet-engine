@@ -2,7 +2,9 @@ export type UserRole =
   | "CUSTOMER"
   | "MERCHANT"
   | "SUPPORT_AGENT"
+  | "RISK_OFFICER"
   | "FINANCE_OPERATOR"
+  | "APPROVER"
   | "ADMIN"
   | "SUPER_ADMIN";
 
@@ -145,6 +147,13 @@ export interface TransactionDetail extends TransactionItem {
     reference: string;
     reason_code: string;
     status: string;
+    evidence_items?: Array<{
+      id: string;
+      title: string;
+      attachment_url?: string | null;
+      note?: string | null;
+      submitted_at: string;
+    }>;
     created_at: string;
   }>;
 }

@@ -5,7 +5,9 @@ class UserRole(StrEnum):
     CUSTOMER = "CUSTOMER"
     MERCHANT = "MERCHANT"
     SUPPORT_AGENT = "SUPPORT_AGENT"
+    RISK_OFFICER = "RISK_OFFICER"
     FINANCE_OPERATOR = "FINANCE_OPERATOR"
+    APPROVER = "APPROVER"
     ADMIN = "ADMIN"
     SUPER_ADMIN = "SUPER_ADMIN"
 
@@ -13,7 +15,9 @@ class UserRole(StrEnum):
 ADMIN_ROLES: frozenset[UserRole] = frozenset(
     {
         UserRole.SUPPORT_AGENT,
+        UserRole.RISK_OFFICER,
         UserRole.FINANCE_OPERATOR,
+        UserRole.APPROVER,
         UserRole.ADMIN,
         UserRole.SUPER_ADMIN,
     }

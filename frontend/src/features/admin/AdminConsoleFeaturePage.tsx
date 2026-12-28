@@ -462,10 +462,12 @@ export const AdminConsolePage: React.FC = () => {
                           value={String(u.role)}
                           onChange={(e) => setUserRole(String(u.id), e.target.value)}
                         >
-                          <option value="CUSTOMER">CUSTOMER</option>
+          <option value="CUSTOMER">CUSTOMER</option>
                           <option value="MERCHANT">MERCHANT</option>
                           <option value="SUPPORT_AGENT">SUPPORT_AGENT</option>
+                          <option value="RISK_OFFICER">RISK_OFFICER</option>
                           <option value="FINANCE_OPERATOR">FINANCE_OPERATOR</option>
+                          <option value="APPROVER">APPROVER</option>
                           <option value="ADMIN">ADMIN</option>
                           <option value="SUPER_ADMIN">SUPER_ADMIN</option>
                         </select>
@@ -1168,11 +1170,13 @@ export const AdminConsolePage: React.FC = () => {
               <div className="grid-3">
                 <select className="select" value={makerAction} onChange={(e) => setMakerAction(e.target.value)}>
                   <option value="MANUAL_ADJUSTMENT">MANUAL_ADJUSTMENT</option>
+                  <option value="HIGH_VALUE_REFUND">HIGH_VALUE_REFUND</option>
                   <option value="WALLET_UNFREEZE">WALLET_UNFREEZE</option>
                   <option value="WALLET_LIMITS_UPDATE">WALLET_LIMITS_UPDATE</option>
                   <option value="TRANSACTION_REVERSE">TRANSACTION_REVERSE</option>
                   <option value="FEE_POLICY_UPDATE">FEE_POLICY_UPDATE</option>
                   <option value="CONFIG_ROLLBACK">CONFIG_ROLLBACK</option>
+                  <option value="PROVIDER_SECRET_ROTATE">PROVIDER_SECRET_ROTATE</option>
                   <option value="ROLE_CHANGE">ROLE_CHANGE</option>
                 </select>
                 <input className="input" value={makerTargetType} onChange={(e) => setMakerTargetType(e.target.value)} placeholder="Target Type (WALLET/TX/POLICY)" />

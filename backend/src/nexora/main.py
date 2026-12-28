@@ -25,6 +25,7 @@ from nexora.modules.auth.models import UserSession
 from nexora.modules.auth.router import router as auth_router
 from nexora.modules.contacts.router import router as contacts_router
 from nexora.modules.dispute.router import router as dispute_router
+from nexora.modules.funding.router import funding_intents_router
 from nexora.modules.funding.router import router as funding_router
 from nexora.modules.fx.router import router as fx_router
 from nexora.modules.idempotency.service import purge_expired_idempotency_records
@@ -44,6 +45,7 @@ from nexora.modules.provider_sim.jobs import process_due_scheduled_jobs
 from nexora.modules.provider_sim.router import router as provider_sim_router
 from nexora.modules.recurring.router import process_due_recurring_payments
 from nexora.modules.recurring.router import router as recurring_router
+from nexora.modules.refund.router import payments_router
 from nexora.modules.refund.router import router as refund_router
 from nexora.modules.support.router import admin_support_router, support_router
 from nexora.modules.transaction.router import statements_router, tx_router
@@ -397,11 +399,13 @@ def create_app() -> FastAPI:
         transfer_router,
         payment_request_router,
         funding_router,
+        funding_intents_router,
         withdrawal_router,
         merchants_router,
         merchant_payments_router,
         payment_intents_router,
         refund_router,
+        payments_router,
         dispute_router,
         recurring_router,
         tx_router,

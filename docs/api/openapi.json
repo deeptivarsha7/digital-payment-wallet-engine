@@ -150,7 +150,7 @@
       "CreateAdminApprovalBody": {
         "properties": {
           "action": {
-            "pattern": "^(TRANSACTION_REVERSE|WALLET_LIMITS_UPDATE|ROLE_CHANGE|MANUAL_ADJUSTMENT|WALLET_UNFREEZE|FEE_POLICY_UPDATE|CONFIG_ROLLBACK)$",
+            "pattern": "^(TRANSACTION_REVERSE|HIGH_VALUE_REFUND|WALLET_LIMITS_UPDATE|ROLE_CHANGE|MANUAL_ADJUSTMENT|WALLET_UNFREEZE|FEE_POLICY_UPDATE|CONFIG_ROLLBACK|PROVIDER_SECRET_ROTATE)$",
             "title": "Action",
             "type": "string"
           },
@@ -257,6 +257,14 @@
             "minLength": 5,
             "title": "Description",
             "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/DisputeEvidenceInput"
+            },
+            "maxItems": 5,
+            "title": "Evidence",
+            "type": "array"
           },
           "reason_code": {
             "maxLength": 64,
@@ -488,6 +496,45 @@
           "masked_identifier"
         ],
         "title": "CreatePaymentMethodRequest",
+        "type": "object"
+      },
+      "CreatePaymentRefundAliasRequest": {
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount"
+          },
+          "amount_minor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount Minor"
+          },
+          "reason": {
+            "maxLength": 255,
+            "minLength": 3,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "CreatePaymentRefundAliasRequest",
         "type": "object"
       },
       "CreatePaymentRequestBody": {
@@ -824,6 +871,45 @@
           "note"
         ],
         "title": "DecideAdminApprovalBody",
+        "type": "object"
+      },
+      "DisputeEvidenceInput": {
+        "properties": {
+          "attachment_url": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attachment Url"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "title": {
+            "maxLength": 120,
+            "minLength": 2,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "DisputeEvidenceInput",
         "type": "object"
       },
       "FreezeWalletRequest": {
@@ -2235,7 +2321,9 @@
           "CUSTOMER",
           "MERCHANT",
           "SUPPORT_AGENT",
+          "RISK_OFFICER",
           "FINANCE_OPERATOR",
+          "APPROVER",
           "ADMIN",
           "SUPER_ADMIN"
         ],
@@ -6848,6 +6936,79 @@
         ]
       }
     },
+    "/api/v1/disputes/{dispute_id}/evidence": {
+      "post": {
+        "description": "Attach supporting documentary evidence to an open or under-review dispute.",
+        "operationId": "add_dispute_evidence_api_v1_disputes__dispute_id__evidence_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "dispute_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Dispute Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Step-Up-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Step-Up-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisputeEvidenceInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Add Dispute Evidence",
+        "tags": [
+          "Disputes"
+        ]
+      }
+    },
     "/api/v1/funding": {
       "post": {
         "operationId": "initiate_funding_api_v1_funding_post",
@@ -6914,6 +7075,69 @@
           }
         ],
         "summary": "Initiate Funding",
+        "tags": [
+          "Funding & Payment Methods"
+        ]
+      }
+    },
+    "/api/v1/funding-intents/{transaction_id}": {
+      "get": {
+        "description": "SRS contract alias for inspecting a funding intent by transaction UUID.",
+        "operationId": "get_funding_intent_api_v1_funding_intents__transaction_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "transaction_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Transaction Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Step-Up-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Step-Up-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Funding Intent",
         "tags": [
           "Funding & Payment Methods"
         ]
@@ -7150,6 +7374,69 @@
           }
         ],
         "summary": "Set Default Payment Method",
+        "tags": [
+          "Funding & Payment Methods"
+        ]
+      }
+    },
+    "/api/v1/funding/{transaction_id}": {
+      "get": {
+        "description": "Fetch funding intent status by transaction UUID.",
+        "operationId": "get_funding_status_api_v1_funding__transaction_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "transaction_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Transaction Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Step-Up-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Step-Up-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Funding Status",
         "tags": [
           "Funding & Payment Methods"
         ]
@@ -8994,6 +9281,78 @@
         ]
       }
     },
+    "/api/v1/payment-requests/bill-splits": {
+      "post": {
+        "description": "Split a shared bill equally or by custom shares across multiple NexaPay friends.",
+        "operationId": "create_bill_split_api_v1_payment_requests_bill_splits_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Step-Up-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Step-Up-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBillSplitBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Bill Split",
+        "tags": [
+          "Payment Requests"
+        ]
+      }
+    },
     "/api/v1/payment-requests/split": {
       "post": {
         "description": "Split a shared bill equally or by custom shares across multiple NexaPay friends.",
@@ -9368,6 +9727,88 @@
         "summary": "Send Payment Request Reminder",
         "tags": [
           "Payment Requests"
+        ]
+      }
+    },
+    "/api/v1/payments/{transaction_id}/refunds": {
+      "post": {
+        "description": "SRS contract alias for creating a full or partial refund against a payment/transfer.",
+        "operationId": "create_payment_refund_alias_api_v1_payments__transaction_id__refunds_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "transaction_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Transaction Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Step-Up-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Step-Up-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePaymentRefundAliasRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Payment Refund Alias",
+        "tags": [
+          "Refunds"
         ]
       }
     },
@@ -11539,6 +11980,85 @@
           }
         ],
         "summary": "Initiate Withdrawal",
+        "tags": [
+          "Withdrawals"
+        ]
+      }
+    },
+    "/api/v1/withdrawals/{withdrawal_id}/cancel": {
+      "post": {
+        "description": "Cancel an unsubmitted/pending withdrawal and atomically release held wallet balance back to available.",
+        "operationId": "cancel_pending_withdrawal_api_v1_withdrawals__withdrawal_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "withdrawal_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Withdrawal Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Step-Up-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Step-Up-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Cancel Pending Withdrawal",
         "tags": [
           "Withdrawals"
         ]

@@ -1176,6 +1176,33 @@ export const WithdrawPage: React.FC = () => {
     }
   };
 
+  const cancelPendingWithdrawal = async () => {
+    const txId = result?.transaction_id ? String(result.transaction_id) : "";
+    if (!txId) return;
+    setSyncing(true);
+    setErr(null);
+    try {
+      const res = await apiRequest<Record<string, unknown>>(`/withdrawals/${txId}/cancel`, {
+        method: "POST",
+        idempotencyKey: rotateIdempotencyKey("withdraw-cancel"),
+      });
+      setResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: res.status,
+              hold_status: res.hold_status || "RELEASED",
+            }
+          : res
+      );
+      await refreshAll();
+    } catch (e2) {
+      setErr(e2 instanceof ApiError ? e2.message : "Could not cancel withdrawal.");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   return (
     <AppLayout title="Withdraw to Bank" subtitle="Simulate bank payout settlement via held-balance reservation (virtual demo funds)">
       <div className="grid-2" style={{ alignItems: "start" }}>
@@ -1190,12 +1217,19 @@ export const WithdrawPage: React.FC = () => {
               <div className={`alert ${alertClass}`}>
                 Withdrawal <span className="mono">{String(result.reference)}</span> · Status:{" "}
                 <strong>{st}</strong> · Hold Status: <strong>{String(result.hold_status)}</strong>
-                {(st === "UNKNOWN" || st === "PENDING" || st === "PROCESSING") && (
+                {(st === "UNKNOWN" || st === "PENDING" || st === "PROCESSING" || st === "CREATED") && (
                   <div style={{ fontSize: 12, marginTop: 6, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span>Hold remains active until bank confirmation or automated reconciliation confirms final state.</span>
-                    <button type="button" className="btn btn-secondary" style={{ padding: "4px 9px", fontSize: 11.5 }} disabled={syncing} onClick={syncWithdrawalStatus}>
-                      <RefreshCw size={12} /> {syncing ? "Checking..." : "Check Bank Status"}
-                    </button>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {(st === "PENDING" || st === "CREATED") && (
+                        <button type="button" className="btn btn-danger" style={{ padding: "4px 9px", fontSize: 11.5 }} disabled={syncing} onClick={cancelPendingWithdrawal}>
+                          Cancel & Release Hold
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-secondary" style={{ padding: "4px 9px", fontSize: 11.5 }} disabled={syncing} onClick={syncWithdrawalStatus}>
+                        <RefreshCw size={12} /> {syncing ? "Checking..." : "Check Bank Status"}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

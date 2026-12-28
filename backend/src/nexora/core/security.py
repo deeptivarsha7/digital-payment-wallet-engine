@@ -238,13 +238,13 @@ def sign_webhook_payload(raw_body: bytes, timestamp: str, secret: str | None = N
     return hmac.new(key, message, hashlib.sha256).hexdigest()
 
 
-def verify_webhook_signature(
+def verify_webhook_signature_with_key_slot(
     raw_body: bytes,
     timestamp: str | None,
     signature: str | None,
     secret: str | None = None,
-) -> None:
-    """Validate HMAC-SHA256 webhook signature and timestamp replay window."""
+) -> str:
+    """Validate HMAC-SHA256 webhook signature and return matched key slot ('PRIMARY' or 'PREVIOUS')."""
     settings = get_settings()
     if not timestamp or not signature:
         raise AuthenticationError(
@@ -266,13 +266,23 @@ def verify_webhook_signature(
     expected = sign_webhook_payload(raw_body, timestamp, secret=secret)
     sig_clean = signature.strip()
     if hmac.compare_digest(expected, sig_clean):
-        return
+        return "PRIMARY"
 
     if secret is None and settings.provider_webhook_previous_secret:
         prev_expected = sign_webhook_payload(
             raw_body, timestamp, secret=settings.provider_webhook_previous_secret
         )
         if hmac.compare_digest(prev_expected, sig_clean):
-            return
+            return "PREVIOUS"
 
     raise AuthenticationError("INVALID_WEBHOOK_SIGNATURE", "Webhook signature verification failed.")
+
+
+def verify_webhook_signature(
+    raw_body: bytes,
+    timestamp: str | None,
+    signature: str | None,
+    secret: str | None = None,
+) -> None:
+    """Validate HMAC-SHA256 webhook signature and timestamp replay window."""
+    verify_webhook_signature_with_key_slot(raw_body, timestamp, signature, secret=secret)

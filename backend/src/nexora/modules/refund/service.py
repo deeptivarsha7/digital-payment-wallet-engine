@@ -6,12 +6,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.enums import (
-    ADMIN_ROLES,
+    PRIVILEGED_FINANCE_ROLES,
     EntryType,
     RefundStatus,
     SpendingCategory,
     TransactionStatus,
     TransactionType,
+    UserRole,
 )
 from nexora.core.exceptions import (
     AuthorizationError,
@@ -44,6 +45,7 @@ async def execute_refund(
     original_transaction_id: uuid.UUID,
     amount_minor: int,
     reason: str,
+    allow_approver_execution: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     validate_positive_minor(amount_minor)
     idem = await acquire_idempotency(
@@ -96,7 +98,9 @@ async def execute_refund(
     if dest_wallet is None or src_wallet is None:
         raise NotFoundError("WALLET_NOT_FOUND", "Originating transfer wallets could not be found.")
 
-    is_admin = actor.role in {r.value for r in ADMIN_ROLES}
+    is_admin = actor.role in {r.value for r in PRIVILEGED_FINANCE_ROLES} or (
+        allow_approver_execution and actor.role == UserRole.APPROVER.value
+    )
     if not is_admin and dest_wallet.user_id != actor.id:
         raise AuthorizationError(
             "FORBIDDEN_REFUND",
