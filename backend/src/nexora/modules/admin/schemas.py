@@ -1,8 +1,10 @@
+import uuid
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from nexora.core.enums import KycTier, UserRole, WalletStatus
+from nexora.core.money import StrictMoneyMinor, StrictNonNegMoneyMinor
 
 
 class UpdateWalletStatusBody(BaseModel):
@@ -11,10 +13,10 @@ class UpdateWalletStatusBody(BaseModel):
 
 
 class AdminUpdateLimitsBody(BaseModel):
-    per_transaction_limit_minor: int = Field(gt=0)
-    daily_limit_minor: int = Field(gt=0)
-    monthly_limit_minor: int = Field(gt=0)
-    require_step_up_above_minor: int = Field(ge=0)
+    per_transaction_limit_minor: StrictMoneyMinor
+    daily_limit_minor: StrictMoneyMinor
+    monthly_limit_minor: StrictMoneyMinor
+    require_step_up_above_minor: StrictNonNegMoneyMinor
 
 
 class UpdateUserRoleBody(BaseModel):
@@ -28,7 +30,9 @@ class UpdateUserKycBody(BaseModel):
 
 
 class CreateAdminApprovalBody(BaseModel):
-    action: str = Field(pattern="^(TRANSACTION_REVERSE|WALLET_LIMITS_UPDATE|ROLE_CHANGE)$")
+    action: str = Field(
+        pattern="^(TRANSACTION_REVERSE|WALLET_LIMITS_UPDATE|ROLE_CHANGE|MANUAL_ADJUSTMENT|WALLET_UNFREEZE|FEE_POLICY_UPDATE|CONFIG_ROLLBACK)$"
+    )
     target_type: str = Field(min_length=2, max_length=32)
     target_id: str = Field(min_length=4, max_length=128)
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -43,7 +47,7 @@ class DecideAdminApprovalBody(BaseModel):
 class ResolveDisputeBody(BaseModel):
     resolution: str = Field(pattern="^(UNDER_REVIEW|RESOLVED_REFUNDED|RESOLVED_REJECTED|CLOSED)$")
     resolution_note: str = Field(min_length=3, max_length=500)
-    refund_amount_minor: int | None = Field(default=None, gt=0)
+    refund_amount_minor: StrictMoneyMinor | None = None
 
 
 class ResolveDiscrepancyBody(BaseModel):
@@ -66,3 +70,25 @@ class ReverseTransactionBody(BaseModel):
 
 class ReviewRiskBody(BaseModel):
     review_note: str = Field(min_length=3, max_length=255)
+
+
+class AssignDiscrepancyBody(BaseModel):
+    assigned_to_user_id: uuid.UUID | None = None
+    severity: str | None = Field(default=None, pattern="^(LOW|MEDIUM|HIGH|CRITICAL)$")
+
+
+class CreateFeePolicyBody(BaseModel):
+    operation_type: str = Field(pattern="^(MERCHANT_PAYMENT|WITHDRAWAL|FX_SELL|TRANSFER)$")
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    flat_fee_minor: StrictNonNegMoneyMinor = 0
+    fee_bps: int = Field(default=0, ge=0, le=2500)
+    min_fee_minor: StrictNonNegMoneyMinor = 0
+    max_fee_minor: StrictNonNegMoneyMinor | None = None
+    description: str = Field(default="Standard fee policy", min_length=3, max_length=255)
+
+
+class RollbackFeePolicyBody(BaseModel):
+    operation_type: str = Field(pattern="^(MERCHANT_PAYMENT|WITHDRAWAL|FX_SELL|TRANSFER)$")
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    target_version: int = Field(ge=1)
+    reason: str = Field(min_length=3, max_length=255)

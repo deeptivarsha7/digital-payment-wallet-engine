@@ -21,6 +21,7 @@ const QUICK_ACTIONS: QuickAction[] = [
   { label: "Merchants & QR Checkout", subtitle: "Scan/pay QR payment links & manage stores", path: "/merchants", keywords: "qr merchant checkout link settle" },
   { label: "Withdraw to Bank", subtitle: "Payout funds with reserved hold tracking", path: "/withdraw", keywords: "withdraw bank payout hold" },
   { label: "Activity & Statements", subtitle: "Download CSV / JSON / official PDF statements", path: "/transactions", keywords: "transactions statements pdf csv history" },
+  { label: "Help & Support Desk", subtitle: "Open support cases and track resolutions", path: "/support", keywords: "support help ticket issue contact" },
   { label: "Security, PIN & 2FA", subtitle: "Set Transaction PIN, TOTP QR & revoke active devices", path: "/security", keywords: "pin mfa totp 2fa password devices session" },
 ];
 

@@ -15,6 +15,7 @@ from nexora.core.database import get_db
 from nexora.core.enums import ADMIN_ROLES
 from nexora.core.exceptions import AuthorizationError, NotFoundError
 from nexora.core.money import format_minor
+from nexora.core.pagination import decode_cursor, encode_cursor
 from nexora.modules.account.models import LedgerAccount
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.dispute.models import Dispute
@@ -185,6 +186,7 @@ async def list_transactions(
     tx_type: str | None = Query(default=None),
     status: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_current_auth),
@@ -202,7 +204,7 @@ async def list_transactions(
         )
     else:
         if not my_wallet_ids:
-            return {"items": [], "limit": limit, "offset": offset}
+            return {"items": [], "limit": limit, "offset": offset, "next_cursor": None, "has_more": False}
         scope_cond = or_(
             LedgerTransaction.initiator_user_id == auth.user.id,
             LedgerTransaction.source_wallet_id.in_(my_wallet_ids),
@@ -223,18 +225,34 @@ async def list_transactions(
                 LedgerTransaction.external_reference.ilike(term),
             )
         )
+    if cursor:
+        cur_dt, cur_id = decode_cursor(cursor)
+        filters.append(
+            or_(
+                LedgerTransaction.created_at < cur_dt,
+                and_(LedgerTransaction.created_at == cur_dt, LedgerTransaction.id < cur_id),
+            )
+        )
 
-    res = await db.execute(
+    stmt = (
         select(LedgerTransaction)
         .where(and_(*filters))
-        .order_by(LedgerTransaction.created_at.desc())
-        .limit(limit)
-        .offset(offset)
+        .order_by(LedgerTransaction.created_at.desc(), LedgerTransaction.id.desc())
+        .limit(limit + 1)
     )
+    if not cursor and offset > 0:
+        stmt = stmt.offset(offset)
+
+    rows = list((await db.execute(stmt)).scalars().all())
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = encode_cursor(page[-1].created_at, page[-1].id) if has_more and page else None
     return {
-        "items": [_serialize_tx_summary(t, my_wallet_ids) for t in res.scalars().all()],
+        "items": [_serialize_tx_summary(t, my_wallet_ids) for t in page],
         "limit": limit,
         "offset": offset,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
     }
 
 

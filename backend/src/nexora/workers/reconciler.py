@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import sys
+from contextlib import suppress
 
 import nexora.models  # noqa: F401 - register ORM metadata
 from nexora.core.config import get_settings
@@ -12,6 +13,7 @@ from nexora.core.database import dispose_database, get_session_factory
 from nexora.core.logging import configure_logging
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.idempotency.service import purge_expired_idempotency_records
+from nexora.modules.outbox.heartbeats import record_worker_heartbeat
 from nexora.modules.outbox.worker import flush_outbox_batch, outbox_dispatcher
 from nexora.modules.provider_sim.jobs import process_due_scheduled_jobs
 from nexora.modules.reconciliation.service import (
@@ -75,6 +77,13 @@ async def _main_async(
                 window_hours=target_window if not full_history else None,
                 flush_outbox=flush_outbox,
             )
+            with suppress(Exception):
+                await record_worker_heartbeat(
+                    "reconciler",
+                    status="HEALTHY",
+                    processed_delta=int(summary["reconciliation"].get("total_checked", 0)),
+                    metadata={"open_discrepancies": summary["reconciliation"].get("open_discrepancies", 0)},
+                )
             print(json.dumps(summary, default=str))
             if once:
                 recon = summary["reconciliation"]

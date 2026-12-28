@@ -1,5 +1,8 @@
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Annotated, Any
+
+from pydantic import BeforeValidator
 
 from nexora.core.exceptions import ValidationError
 
@@ -22,6 +25,59 @@ SUPPORTED_CURRENCIES: dict[str, CurrencySpec] = {
     "JPY": CurrencySpec(code="JPY", minor_unit_digits=0, symbol="¥", name="Japanese Yen"),
     "BHD": CurrencySpec(code="BHD", minor_unit_digits=3, symbol="BD", name="Bahraini Dinar"),
 }
+
+
+def validate_strict_minor_value(value: Any) -> int:
+    """Reject JSON floats/booleans so binary floating-point values never enter the financial domain."""
+    if isinstance(value, bool) or isinstance(value, float):
+        raise ValueError("Floating-point and boolean monetary values are forbidden; supply integer minor units.")
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError("Amount minor units must be strictly greater than zero.")
+        if value > 10**14:
+            raise ValueError("Amount exceeds maximum allowed single operation limit.")
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        if parsed <= 0 or parsed > 10**14:
+            raise ValueError("Amount minor units must be within 1..10^14.")
+        return parsed
+    raise ValueError("Amount must be a positive integer in minor units.")
+
+
+def validate_strict_non_neg_minor(value: Any) -> int:
+    """Strict integer validator allowing zero (for thresholds/flat fees), rejecting binary floats."""
+    if isinstance(value, bool) or isinstance(value, float):
+        raise ValueError("Floating-point and boolean monetary values are forbidden.")
+    if isinstance(value, int):
+        if value < 0 or value > 10**14:
+            raise ValueError("Amount minor units must be between 0 and 10^14.")
+        return value
+    raise ValueError("Amount must be a non-negative integer in minor units.")
+
+
+StrictMoneyMinor = Annotated[int, BeforeValidator(validate_strict_minor_value)]
+StrictNonNegMoneyMinor = Annotated[int, BeforeValidator(validate_strict_non_neg_minor)]
+
+
+def resolve_minor_from_input(
+    amount_minor: int | None,
+    amount_major: str | None,
+    currency: str,
+) -> int:
+    """Resolve explicit integer `amount_minor` or decimal string `amount` (forbidding binary floats)."""
+    if amount_minor is not None and amount_major is not None:
+        raise ValidationError(
+            "AMBIGUOUS_AMOUNT",
+            "Provide either integer amount_minor or decimal string amount, not both.",
+        )
+    if amount_minor is not None:
+        return validate_positive_minor(amount_minor)
+    if amount_major is not None:
+        if isinstance(amount_major, (float, bool)):
+            raise ValidationError("INVALID_AMOUNT", "Floating-point monetary amounts are forbidden.")
+        return parse_major_to_minor(str(amount_major), currency)
+    raise ValidationError("AMOUNT_REQUIRED", "Specify amount_minor or decimal amount.")
 
 
 def validate_currency(currency: str) -> CurrencySpec:

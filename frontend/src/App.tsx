@@ -5,7 +5,7 @@ import { AuthProvider, useAuth } from "./context/AuthContext";
 import { LandingPage } from "./pages/LandingPage";
 
 const AdminConsolePage = lazy(() =>
-  import("./pages/AdminConsolePage").then((m) => ({ default: m.AdminConsolePage }))
+  import("./features/admin/AdminConsoleFeaturePage").then((m) => ({ default: m.AdminConsolePage }))
 );
 const LoginPage = lazy(() => import("./pages/AuthPages").then((m) => ({ default: m.LoginPage })));
 const RegisterPage = lazy(() => import("./pages/AuthPages").then((m) => ({ default: m.RegisterPage })));
@@ -18,40 +18,43 @@ const FxExchangePage = lazy(() =>
 );
 const WalletsPage = lazy(() => import("./pages/WalletsPage").then((m) => ({ default: m.WalletsPage })));
 const DisputesPage = lazy(() =>
-  import("./pages/LedgerAndAccountPages").then((m) => ({ default: m.DisputesPage }))
+  import("./features/accounts/AccountFeaturePages").then((m) => ({ default: m.DisputesPage }))
 );
 const NotificationsPage = lazy(() =>
-  import("./pages/LedgerAndAccountPages").then((m) => ({ default: m.NotificationsPage }))
+  import("./features/notifications/NotificationsFeaturePage").then((m) => ({ default: m.NotificationsFeaturePage }))
+);
+const SupportPage = lazy(() =>
+  import("./features/support/SupportPage").then((m) => ({ default: m.SupportPage }))
 );
 const RecurringPage = lazy(() =>
-  import("./pages/LedgerAndAccountPages").then((m) => ({ default: m.RecurringPage }))
+  import("./features/accounts/AccountFeaturePages").then((m) => ({ default: m.RecurringPage }))
 );
 const RefundsPage = lazy(() =>
-  import("./pages/LedgerAndAccountPages").then((m) => ({ default: m.RefundsPage }))
+  import("./features/accounts/AccountFeaturePages").then((m) => ({ default: m.RefundsPage }))
 );
 const SecurityAndProfilePage = lazy(() =>
-  import("./pages/LedgerAndAccountPages").then((m) => ({ default: m.SecurityAndProfilePage }))
+  import("./features/accounts/AccountFeaturePages").then((m) => ({ default: m.SecurityAndProfilePage }))
 );
 const TransactionDetailPage = lazy(() =>
-  import("./pages/LedgerAndAccountPages").then((m) => ({ default: m.TransactionDetailPage }))
+  import("./features/transactions/TransactionsFeaturePages").then((m) => ({ default: m.TransactionDetailPage }))
 );
 const TransactionsPage = lazy(() =>
-  import("./pages/LedgerAndAccountPages").then((m) => ({ default: m.TransactionsPage }))
+  import("./features/transactions/TransactionsFeaturePages").then((m) => ({ default: m.TransactionsPage }))
 );
 const AddMoneyPage = lazy(() =>
-  import("./pages/PaymentFlowsPages").then((m) => ({ default: m.AddMoneyPage }))
+  import("./features/payments/PaymentsFeaturePages").then((m) => ({ default: m.AddMoneyPage }))
 );
 const MerchantsPage = lazy(() =>
-  import("./pages/PaymentFlowsPages").then((m) => ({ default: m.MerchantsPage }))
+  import("./features/merchants/MerchantsFeaturePage").then((m) => ({ default: m.MerchantsPage }))
 );
 const RequestMoneyPage = lazy(() =>
-  import("./pages/PaymentFlowsPages").then((m) => ({ default: m.RequestMoneyPage }))
+  import("./features/payments/PaymentsFeaturePages").then((m) => ({ default: m.RequestMoneyPage }))
 );
 const SendMoneyPage = lazy(() =>
-  import("./pages/PaymentFlowsPages").then((m) => ({ default: m.SendMoneyPage }))
+  import("./features/payments/PaymentsFeaturePages").then((m) => ({ default: m.SendMoneyPage }))
 );
 const WithdrawPage = lazy(() =>
-  import("./pages/PaymentFlowsPages").then((m) => ({ default: m.WithdrawPage }))
+  import("./features/payments/PaymentsFeaturePages").then((m) => ({ default: m.WithdrawPage }))
 );
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -88,6 +91,7 @@ export const App: React.FC = () => {
               <Route path="/refunds" element={<ProtectedRoute><RefundsPage /></ProtectedRoute>} />
               <Route path="/recurring" element={<ProtectedRoute><RecurringPage /></ProtectedRoute>} />
               <Route path="/disputes" element={<ProtectedRoute><DisputesPage /></ProtectedRoute>} />
+              <Route path="/support" element={<ProtectedRoute><SupportPage /></ProtectedRoute>} />
               <Route path="/notifications" element={<ProtectedRoute><NotificationsPage /></ProtectedRoute>} />
               <Route path="/security" element={<ProtectedRoute><SecurityAndProfilePage mode="security" /></ProtectedRoute>} />
               <Route path="/profile" element={<ProtectedRoute><SecurityAndProfilePage mode="profile" /></ProtectedRoute>} />

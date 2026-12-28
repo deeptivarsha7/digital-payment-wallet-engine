@@ -11,7 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.database import get_db
 from nexora.core.enums import PaymentRequestStatus
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
-from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.money import (
+    StrictMoneyMinor,
+    format_minor,
+    resolve_minor_from_input,
+    validate_currency,
+)
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
@@ -32,7 +37,8 @@ class CreatePaymentRequestBody(BaseModel):
     payer_id: uuid.UUID | None = None
     payer_email: EmailStr | None = None
     payer_identifier: str | None = Field(default=None, min_length=2, max_length=255)
-    amount_minor: int = Field(gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     description: str | None = Field(default=None, max_length=255)
     expires_in_hours: int = Field(default=72, ge=1, le=720)
@@ -40,12 +46,14 @@ class CreatePaymentRequestBody(BaseModel):
 
 class SplitParticipantInput(BaseModel):
     identifier: str = Field(min_length=2, max_length=255)
-    amount_minor: int | None = Field(default=None, gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
 
 
 class CreateBillSplitBody(BaseModel):
     participants: list[SplitParticipantInput] = Field(min_length=1, max_length=12)
-    total_amount_minor: int | None = Field(default=None, gt=0)
+    total_amount_minor: StrictMoneyMinor | None = None
+    total_amount: str | None = Field(default=None, min_length=1, max_length=32)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     description: str = Field(default="Shared expense split", min_length=2, max_length=255)
     expires_in_hours: int = Field(default=72, ge=1, le=720)
@@ -110,7 +118,7 @@ async def create_payment_request(
     db: AsyncSession = Depends(get_db),
 ):
     spec = validate_currency(body.currency)
-    validate_positive_minor(body.amount_minor)
+    resolved_amount_minor = resolve_minor_from_input(body.amount_minor, body.amount, spec.code)
 
     if body.payer_id is None and body.payer_email is None and not body.payer_identifier:
         raise ValidationError("PAYER_REQUIRED", "Specify payer_id, payer_email, or payer_identifier.")
@@ -147,7 +155,7 @@ async def create_payment_request(
         requester_user_id=auth.user.id,
         payer_user_id=payer.id,
         requester_wallet_id=requester_wallet.id,
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_amount_minor,
         currency=spec.code,
         description=body.description or f"Payment request from {auth.user.full_name}",
         status=PaymentRequestStatus.PENDING.value,
@@ -212,20 +220,19 @@ async def create_bill_split(
     now = datetime.now(UTC)
     split_group_id = uuid.uuid4()
 
-    custom_mode = all(p.amount_minor is not None for p in body.participants)
+    custom_mode = all(p.amount_minor is not None or p.amount is not None for p in body.participants)
     shares: list[int]
     if custom_mode:
-        shares = []
-        for p in body.participants:
-            if p.amount_minor is None:
-                raise ValidationError("AMOUNT_REQUIRED", "Custom split participants require amount_minor.")
-            shares.append(validate_positive_minor(p.amount_minor))
+        shares = [
+            resolve_minor_from_input(p.amount_minor, p.amount, spec.code)
+            for p in body.participants
+        ]
     else:
-        if body.total_amount_minor is None:
+        if body.total_amount_minor is None and body.total_amount is None:
             raise ValidationError("AMOUNT_REQUIRED", "Provide total_amount_minor or per-participant amount_minor.")
-        validate_positive_minor(body.total_amount_minor)
+        resolved_total = resolve_minor_from_input(body.total_amount_minor, body.total_amount, spec.code)
         n = len(body.participants)
-        base, rem = divmod(body.total_amount_minor, n)
+        base, rem = divmod(resolved_total, n)
         if base <= 0:
             raise ValidationError("SPLIT_SHARE_TOO_SMALL", "Total amount is too small to split across participants.")
         shares = [base + (1 if idx < rem else 0) for idx in range(n)]

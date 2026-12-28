@@ -224,6 +224,7 @@ async def serialize_wallet(session: AsyncSession, wallet: Wallet) -> dict[str, A
     total_minor = available_minor + held_minor
     limits = await session.get(TransactionLimit, wallet.id)
     daily_spent, monthly_spent = await get_wallet_limit_usage(session, wallet.id)
+    as_of = datetime.now(UTC)
 
     return {
         "id": str(wallet.id),
@@ -238,6 +239,8 @@ async def serialize_wallet(session: AsyncSession, wallet: Wallet) -> dict[str, A
         "available_balance_minor": available_minor,
         "held_balance_minor": held_minor,
         "total_balance_minor": total_minor,
+        "ledger_balance_minor": total_minor,
+        "as_of": as_of.isoformat(),
         "available_formatted": format_minor(available_minor, wallet.currency),
         "held_formatted": format_minor(held_minor, wallet.currency),
         "total_formatted": format_minor(total_minor, wallet.currency),
@@ -250,6 +253,8 @@ async def serialize_wallet(session: AsyncSession, wallet: Wallet) -> dict[str, A
             "require_step_up_above_minor": limits.require_step_up_above_minor if limits else 0,
             "daily_spent_minor": daily_spent,
             "monthly_spent_minor": monthly_spent,
+            "remaining_daily_minor": max(0, limits.daily_limit_minor - daily_spent) if limits else 0,
+            "remaining_monthly_minor": max(0, limits.monthly_limit_minor - monthly_spent) if limits else 0,
             "daily_spent_formatted": format_minor(daily_spent, wallet.currency),
             "monthly_spent_formatted": format_minor(monthly_spent, wallet.currency),
         },

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.database import get_db
 from nexora.core.enums import SpendingCategory, TransactionStatus, TransactionType
 from nexora.core.exceptions import NotFoundError
-from nexora.core.money import format_minor, validate_currency
+from nexora.core.money import StrictMoneyMinor, format_minor, validate_currency
 from nexora.modules.account.models import LedgerAccount, WalletBalance
 from nexora.modules.analytics.models import SpendingBudget
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
@@ -24,7 +24,7 @@ router = APIRouter(prefix="/analytics", tags=["Spending Intelligence"])
 class UpsertBudgetRequest(BaseModel):
     category: SpendingCategory
     currency: str = Field(default="INR", min_length=3, max_length=3)
-    monthly_limit_minor: int = Field(gt=0)
+    monthly_limit_minor: StrictMoneyMinor
 
 
 @router.get("/spending")

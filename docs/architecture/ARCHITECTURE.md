@@ -64,6 +64,34 @@ sequenceDiagram
    - `wallet_balances` Write Restriction (`0009_projection_write_guard`): `nexora_app` holds `SELECT`-only table access on `wallet_balances` and writes solely through `SECURITY DEFINER` helpers (`fn_init_wallet_balance_projection` and `fn_apply_wallet_balance_projection`), guarded by `trg_protect_wallet_balances_projection` and commit-time `trg_verify_wb_matches_ledger` asserting exact parity with immutable `ledger_entries`.
 3. **Isolation Level (`READ COMMITTED` + Serialized Limit & Account Locks)**: Uses PostgreSQL's `READ COMMITTED` paired with deterministic row locking (`User FOR NO KEY UPDATE -> TransactionLimit FOR UPDATE` before spend aggregation -> ascending `WalletBalance` locks by `account_id ASC`) and bounded retry handling on SQLSTATE `40P01` / `40001`. Rather than claiming global serializability for the whole database, every financial writer follows this identical locking protocol to serialize conflicting account, spending-limit, and burst-velocity mutations cleanly without `AB -> BA` deadlocks.
 4. **Client Web-Shell Scope**: React 19 UI provides an installable web-shell `manifest.webmanifest` without offline caching or offline queueing of financial mutations; retries operate against durable server-side idempotency keys (`sessionStorage`-persisted across reloads).
-4. **Durable Atomic Idempotency Reservation**: `acquire_idempotency` inserts `IN_PROGRESS` via `ON CONFLICT DO NOTHING` **before** running domain logic, defaults `FINANCIAL` operation keys to `90`-day retention (`STANDARD` keys `24`h), never expires `IN_PROGRESS` keys, and replays stored responses on duplicate retries (`422` on payload mismatch).
-5. **Reversal & Spent-Money Policy (`HTTP 409`)**: Full and multiple partial refunds (`POST /api/v1/refunds` and `POST /api/v1/admin/transactions/{id}/reverse`) lock the original `LedgerTransaction` `FOR UPDATE` and issue immutable compensating entries against the original transaction, capping cumulative refunds at `amount_minor`. If the recipient has already spent the funds (`balance_minor < refund_amount` under `allow_negative=false`), the reversal rejects deterministically with **HTTP 409 (`INSUFFICIENT_FUNDS`)** and records the rejected attempt in `audit_logs`.
-6. **Outbox Claim/Lease, Post-Commit Notifications & Scalable Reconciliation**: The outbox publisher claims batches via `SKIP LOCKED` + lease expiration (with adaptive mid-batch lease renewal), commits immediately before Kafka network I/O, finalizes `PUBLISHED`/`RETRYING` in a second short transaction, dispatches WebSocket alerts strictly post-commit (relayed across workers via Redis Pub/Sub), and runs Kafka consumption under a supervised backoff loop. Reconciliation scans provider and ledger records via keyset-paginated batches and SQL `NOT EXISTS` anti-joins (`window_hours` / `batch_size`), separates external settlement matching from internal zero-sum/projection audits, deduplicates `OPEN` discrepancies via partial unique index `uq_open_recon_discrepancy`, and safely resolves stuck `UNKNOWN` states only against verified terminal provider records (`operation_type`, `internal_transaction_id`, `amount_minor`, `currency`) behind `PaymentProviderAdapter`.
+5. **Durable Atomic Idempotency Reservation**: `acquire_idempotency` inserts `IN_PROGRESS` via `ON CONFLICT DO NOTHING` **before** running domain logic, defaults `FINANCIAL` operation keys to `90`-day retention (`STANDARD` keys `24`h), never expires `IN_PROGRESS` keys, and replays stored responses on duplicate retries (`422` on payload mismatch).
+6. **Reversal & Spent-Money Policy (`HTTP 409`)**: Full and multiple partial refunds (`POST /api/v1/refunds` and `POST /api/v1/admin/transactions/{id}/reverse`) lock the original `LedgerTransaction` `FOR UPDATE` and issue immutable compensating entries against the original transaction, capping cumulative refunds at `amount_minor`. If the recipient has already spent the funds (`balance_minor < refund_amount` under `allow_negative=false`), the reversal rejects deterministically with **HTTP 409 (`INSUFFICIENT_FUNDS`)** and records the rejected attempt in `audit_logs`.
+7. **Outbox Claim/Lease, Post-Commit Notifications & Scalable Reconciliation**: The outbox publisher claims batches via `SKIP LOCKED` + lease expiration (with adaptive mid-batch lease renewal), commits immediately before Kafka network I/O, finalizes `PUBLISHED`/`RETRYING` in a second short transaction, dispatches WebSocket alerts strictly post-commit (relayed across workers via Redis Pub/Sub), and runs Kafka consumption under a supervised backoff loop. Reconciliation scans provider and ledger records via keyset-paginated batches and SQL `NOT EXISTS` anti-joins (`window_hours` / `batch_size`), updates `reconciliation_checkpoints`, separates external settlement matching from internal zero-sum/projection audits, deduplicates `OPEN` discrepancies via partial unique index `uq_open_recon_discrepancy`, and safely resolves stuck `UNKNOWN` states only against verified terminal provider records (`operation_type`, `internal_transaction_id`, `amount_minor`, `currency`) behind `PaymentProviderAdapter`.
+
+---
+
+## C4 Architecture Views (Context & Container Diagrams)
+
+### C4 Level 1 — System Context
+```mermaid
+flowchart LR
+    Cust["Customer / Merchant User"] -->|HTTPS SPA & WebSocket| NexaPay["NexaPay Wallet Platform (Nexora Engine)"]
+    Ops["Finance / Risk / Support Staff"] -->|HTTPS Step-Up Admin UI| NexaPay
+    NexaPay -->|"Signed HMAC Webhooks (SimulatorAdapter)"| ExtRail["Simulated Payment Provider"]
+    NexaPay -->|"Prometheus /metrics & JSON Logs"| Obs["Prometheus & Grafana Stack"]
+```
+
+### C4 Level 2 — Container Diagram
+```mermaid
+flowchart TB
+    Browser["React 19 + TypeScript SPA (Nginx)"] -->|"HTTPS /api/v1 + WS /ws/notifications"| API["FastAPI Modular Monolith (uvicorn)"]
+    API -->|"asyncpg Least-Privilege Runtime Role"| PG["PostgreSQL 18 (Authoritative Financial SoR)"]
+    API -->|"Rate Limits, Velocity, WS Tickets & PubSub"| Redis["Redis 7"]
+    OutboxW["Outbox & Scheduled Jobs Workers"] -->|"SKIP LOCKED Lease Poll"| PG
+    OutboxW -->|"Publish Domain Events"| Kafka["Apache Kafka"]
+    NotifW["Notification Consumer Worker"] -->|Consume Events & Push Alerts| Kafka
+    NotifW --> PG
+    ReconW["Reconciler & Maintenance Worker"] -->|"REPEATABLE READ Parity + Checkpoints"| PG
+    RecurringW["Recurring Payments Worker"] -->|"SAVEPOINT Cycles"| PG
+```
+

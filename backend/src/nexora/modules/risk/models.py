@@ -30,6 +30,8 @@ class RiskAssessment(Base):
     amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    rule_version: Mapped[str] = mapped_column(String(32), nullable=False, default="risk-v1")
+    limit_policy_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     risk_score: Mapped[int] = mapped_column(Integer, nullable=False)
     reason_codes: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)

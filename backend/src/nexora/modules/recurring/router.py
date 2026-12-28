@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.database import get_db, get_session_factory
 from nexora.core.enums import RecurringFrequency, RecurringStatus
 from nexora.core.exceptions import AuthorizationError, NexoraError, NotFoundError, ValidationError
-from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.money import (
+    StrictMoneyMinor,
+    format_minor,
+    resolve_minor_from_input,
+    validate_currency,
+)
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.notification.models import Notification
 from nexora.modules.recurring.models import RecurringPayment
@@ -26,7 +31,8 @@ class CreateRecurringRequest(BaseModel):
     recipient_email: EmailStr | None = None
     recipient_identifier: str | None = Field(default=None, min_length=2, max_length=255)
     source_wallet_id: uuid.UUID | None = None
-    amount_minor: int = Field(gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     frequency: RecurringFrequency
     description: str | None = Field(default=None, max_length=255)
@@ -183,7 +189,7 @@ async def create_recurring(
     db: AsyncSession = Depends(get_db),
 ):
     spec = validate_currency(body.currency)
-    validate_positive_minor(body.amount_minor)
+    resolved_amount_minor = resolve_minor_from_input(body.amount_minor, body.amount, spec.code)
 
     if not body.recipient_email and not body.recipient_identifier:
         raise ValidationError("RECIPIENT_REQUIRED", "Specify recipient_email or recipient_identifier.")
@@ -211,7 +217,7 @@ async def create_recurring(
         user_id=auth.user.id,
         source_wallet_id=wallet.id,
         recipient_user_id=recipient.id,
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_amount_minor,
         currency=spec.code,
         frequency=body.frequency.value,
         description=body.description or f"Scheduled transfer to {recipient.full_name}",

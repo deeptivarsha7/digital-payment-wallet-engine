@@ -68,7 +68,11 @@ async def execute_refund(
     orig = orig_res.scalar_one_or_none()
     if orig is None:
         raise NotFoundError("TRANSACTION_NOT_FOUND", "Original transaction not found.")
-    if orig.tx_type not in (TransactionType.MERCHANT_PAYMENT.value, TransactionType.TRANSFER.value):
+    if orig.tx_type not in (
+        TransactionType.MERCHANT_PAYMENT.value,
+        TransactionType.TRANSFER.value,
+        TransactionType.HOLD_CAPTURE.value,
+    ):
         raise ValidationError(
             "REFUND_UNSUPPORTED_TX_TYPE",
             f"Transactions of type '{orig.tx_type}' cannot be refunded via wallet refund.",

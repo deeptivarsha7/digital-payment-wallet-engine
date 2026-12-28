@@ -24,7 +24,7 @@ class Wallet(Base):
     __tablename__ = "wallets"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('ACTIVE','FROZEN','SUSPENDED','CLOSED')",
+            "status IN ('ACTIVE','FROZEN','REVIEW','SUSPENDED','CLOSED')",
             name="chk_wallets_status",
         ),
         CheckConstraint(

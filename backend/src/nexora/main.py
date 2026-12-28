@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from nexora.core.config import get_settings
@@ -28,6 +28,7 @@ from nexora.modules.dispute.router import router as dispute_router
 from nexora.modules.funding.router import router as funding_router
 from nexora.modules.fx.router import router as fx_router
 from nexora.modules.idempotency.service import purge_expired_idempotency_records
+from nexora.modules.merchant.payment_intents import payment_intents_router
 from nexora.modules.merchant.router import merchant_payments_router, merchants_router
 from nexora.modules.notification.router import (
     notifications_websocket_endpoint,
@@ -36,6 +37,7 @@ from nexora.modules.notification.router import (
 from nexora.modules.notification.router import (
     router as notification_router,
 )
+from nexora.modules.outbox.models import WorkerHeartbeat
 from nexora.modules.outbox.worker import flush_outbox_batch, outbox_dispatcher, run_kafka_consumer_loop
 from nexora.modules.payment_request.router import router as payment_request_router
 from nexora.modules.provider_sim.jobs import process_due_scheduled_jobs
@@ -43,6 +45,7 @@ from nexora.modules.provider_sim.router import router as provider_sim_router
 from nexora.modules.recurring.router import process_due_recurring_payments
 from nexora.modules.recurring.router import router as recurring_router
 from nexora.modules.refund.router import router as refund_router
+from nexora.modules.support.router import admin_support_router, support_router
 from nexora.modules.transaction.router import statements_router, tx_router
 from nexora.modules.transfer.router import router as transfer_router
 from nexora.modules.user.router import security_router, users_router
@@ -338,6 +341,37 @@ def create_app() -> FastAPI:
             ),
         }
 
+    @app.get("/health/workers", tags=["Health & Observability"])
+    async def workers_health():
+        now = datetime.now(UTC)
+        factory = get_session_factory()
+        async with factory() as session:
+            rows = list(
+                (await session.execute(select(WorkerHeartbeat).order_by(WorkerHeartbeat.worker_name.asc())))
+                .scalars()
+                .all()
+            )
+        workers = [
+            {
+                "worker_name": w.worker_name,
+                "status": w.status,
+                "is_stale": (now - w.last_heartbeat_at).total_seconds() > 120,
+                "last_heartbeat_at": w.last_heartbeat_at.isoformat(),
+                "last_success_at": w.last_success_at.isoformat() if w.last_success_at else None,
+                "last_error": w.last_error,
+                "processed_count": w.processed_count,
+                "queue_depth": w.queue_depth,
+            }
+            for w in rows
+        ]
+        stale_count = sum(1 for w in workers if w["is_stale"] or w["status"] == "DEGRADED")
+        return {
+            "status": "degraded" if stale_count > 0 else "ok",
+            "worker_mode": "in_process" if settings.enable_background_workers else "external_workers",
+            "stale_count": stale_count,
+            "workers": workers,
+        }
+
     @app.get("/metrics", tags=["Health & Observability"])
     async def metrics(request: Request):
         if settings.metrics_token:
@@ -366,17 +400,20 @@ def create_app() -> FastAPI:
         withdrawal_router,
         merchants_router,
         merchant_payments_router,
+        payment_intents_router,
         refund_router,
         dispute_router,
         recurring_router,
         tx_router,
         statements_router,
         notification_router,
+        support_router,
         analytics_router,
         contacts_router,
         fx_router,
         provider_sim_router,
         admin_router,
+        admin_support_router,
     ):
         app.include_router(r, prefix=v1)
 

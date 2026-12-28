@@ -88,6 +88,8 @@ class OutboxDispatcher:
                 {
                     "event_id": str(event.id),
                     "event_version": getattr(event, "event_version", 1),
+                    "schema_version": getattr(event, "event_version", 1),
+                    "correlation_id": event.payload.get("request_id") if isinstance(event.payload, dict) else None,
                     "event_type": event.event_type,
                     "aggregate_type": event.aggregate_type,
                     "aggregate_id": event.aggregate_id,

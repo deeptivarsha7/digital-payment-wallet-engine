@@ -19,7 +19,12 @@ from nexora.core.enums import (
     TransactionType,
 )
 from nexora.core.exceptions import AuthorizationError, NotFoundError, ValidationError
-from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.money import (
+    StrictMoneyMinor,
+    format_minor,
+    resolve_minor_from_input,
+    validate_currency,
+)
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
@@ -47,7 +52,8 @@ router = APIRouter(prefix="/withdrawals", tags=["Withdrawals"])
 class WithdrawalRequest(BaseModel):
     wallet_id: uuid.UUID | None = None
     payment_method_id: uuid.UUID | None = None
-    amount_minor: int = Field(gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     sim_mode: ProviderSimMode = ProviderSimMode.SUCCESS
     description: str | None = Field(default=None, max_length=255)
@@ -62,7 +68,7 @@ async def initiate_withdrawal(
     settings = get_settings()
     await rate_limiter.check_and_increment(f"withdrawal:user:{auth.user.id}", limit=150, window_seconds=60)
     spec = validate_currency(body.currency)
-    validate_positive_minor(body.amount_minor)
+    resolved_amount_minor = resolve_minor_from_input(body.amount_minor, body.amount, spec.code)
 
     sim_enabled = settings.is_provider_simulator_enabled
     if not sim_enabled:
@@ -143,7 +149,7 @@ async def initiate_withdrawal(
                     user_id=auth.user.id,
                     wallet=wallet,
                     operation="WITHDRAWAL",
-                    amount_minor=body.amount_minor,
+                    amount_minor=resolved_amount_minor,
                     currency=spec.code,
                     step_up_verified=auth.step_up_verified,
                     enforce=True,
@@ -164,18 +170,18 @@ async def initiate_withdrawal(
                     tx_type=TransactionType.WITHDRAWAL,
                     status=initial_status,
                     currency=spec.code,
-                    amount_minor=body.amount_minor,
+                    amount_minor=resolved_amount_minor,
                     legs=[
                         LedgerLeg(
                             account_id=src_avail.id,
                             entry_type=EntryType.DEBIT,
-                            amount_minor=body.amount_minor,
+                            amount_minor=resolved_amount_minor,
                             description=f"Reserve funds for withdrawal {provider_ref}",
                         ),
                         LedgerLeg(
                             account_id=src_held.id,
                             entry_type=EntryType.CREDIT,
-                            amount_minor=body.amount_minor,
+                            amount_minor=resolved_amount_minor,
                             description=f"Held pending bank payout {provider_ref}",
                         ),
                     ],
@@ -197,7 +203,7 @@ async def initiate_withdrawal(
                 hold = TransactionHold(
                     wallet_id=wallet.id,
                     transaction_id=tx.id,
-                    amount_minor=body.amount_minor,
+                    amount_minor=resolved_amount_minor,
                     currency=spec.code,
                     status=HoldStatus.ACTIVE.value,
                     reason=f"Pending withdrawal {provider_ref}",
@@ -212,7 +218,7 @@ async def initiate_withdrawal(
                     provider_reference=provider_ref,
                     operation_type="WITHDRAWAL",
                     internal_transaction_id=tx.id,
-                    amount_minor=body.amount_minor,
+                    amount_minor=resolved_amount_minor,
                     currency=spec.code,
                     sim_mode=effective_mode,
                 )
@@ -228,7 +234,7 @@ async def initiate_withdrawal(
                         provider_reference=provider_ref,
                         event_type=f"WITHDRAWAL_{reported}",
                         operation_type="WITHDRAWAL",
-                        amount_minor=body.amount_minor,
+                        amount_minor=resolved_amount_minor,
                         currency=spec.code,
                         status=reported,
                         failure_reason="SIMULATED_BANK_PAYOUT_FAILED" if reported == "FAILED" else None,
@@ -279,7 +285,7 @@ async def initiate_withdrawal(
                         aggregate_id=provider_ref,
                         payload={
                             "provider_reference": provider_ref,
-                            "amount_minor": body.amount_minor,
+                            "amount_minor": resolved_amount_minor,
                             "currency": spec.code,
                             "status": "SUCCEEDED",
                             "event_type": "WITHDRAWAL_SUCCEEDED",

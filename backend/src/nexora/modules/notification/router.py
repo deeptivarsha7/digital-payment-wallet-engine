@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +20,7 @@ from nexora.core.metrics import WS_CONNECTIONS_ACTIVE, WS_NOTIFICATIONS_SENT_TOT
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.models import UserSession
-from nexora.modules.notification.models import Notification
+from nexora.modules.notification.models import Notification, NotificationPreference
 from nexora.modules.user.models import User
 
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
@@ -198,6 +199,61 @@ async def mark_all_read(
     )
     await db.commit()
     return {"status": "all_marked_read"}
+
+
+class NotificationPreferenceBody(BaseModel):
+    in_app_enabled: bool = True
+    email_enabled: bool = False
+    sms_enabled: bool = False
+    security_alerts_only: bool = False
+
+
+def _serialize_notification_pref(user_id: uuid.UUID, pref: NotificationPreference | None) -> dict[str, Any]:
+    return {
+        "user_id": str(user_id),
+        "in_app_enabled": pref.in_app_enabled if pref else True,
+        "email_enabled": pref.email_enabled if pref else False,
+        "sms_enabled": pref.sms_enabled if pref else False,
+        "security_alerts_only": pref.security_alerts_only if pref else False,
+        "updated_at": pref.updated_at.isoformat() if pref else None,
+    }
+
+
+@router.get("/preferences")
+async def get_notification_preferences(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    pref = await db.get(NotificationPreference, auth.user.id)
+    return _serialize_notification_pref(auth.user.id, pref)
+
+
+@router.put("/preferences")
+async def update_notification_preferences(
+    body: NotificationPreferenceBody,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    now = datetime.now(UTC)
+    pref = await db.get(NotificationPreference, auth.user.id)
+    if pref is None:
+        pref = NotificationPreference(
+            user_id=auth.user.id,
+            in_app_enabled=body.in_app_enabled,
+            email_enabled=body.email_enabled,
+            sms_enabled=body.sms_enabled,
+            security_alerts_only=body.security_alerts_only,
+            updated_at=now,
+        )
+        db.add(pref)
+    else:
+        pref.in_app_enabled = body.in_app_enabled
+        pref.email_enabled = body.email_enabled
+        pref.sms_enabled = body.sms_enabled
+        pref.security_alerts_only = body.security_alerts_only
+        pref.updated_at = now
+    await db.commit()
+    return _serialize_notification_pref(auth.user.id, pref)
 
 
 async def _is_ws_session_active(user_uuid: uuid.UUID, sess_uuid: uuid.UUID) -> bool:

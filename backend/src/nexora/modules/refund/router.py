@@ -8,8 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.database import get_db, get_session_factory, run_with_deadlock_retry
 from nexora.core.enums import ADMIN_ROLES
-from nexora.core.exceptions import AuthorizationError
-from nexora.core.money import format_minor
+from nexora.core.exceptions import AuthorizationError, NotFoundError
+from nexora.core.money import (
+    StrictMoneyMinor,
+    format_minor,
+    resolve_minor_from_input,
+    validate_positive_minor,
+)
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.ledger.models import LedgerTransaction
 from nexora.modules.refund.models import Refund
@@ -22,7 +27,8 @@ router = APIRouter(prefix="/refunds", tags=["Refunds"])
 
 class CreateRefundRequest(BaseModel):
     original_transaction_id: uuid.UUID
-    amount_minor: int = Field(gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
     reason: str = Field(min_length=3, max_length=255)
 
 
@@ -89,12 +95,21 @@ async def create_refund(
                 actor = await session.get(User, auth.user.id)
                 if actor is None:
                     raise AuthorizationError("USER_NOT_FOUND", "Authenticated user not found.")
+                if body.amount is not None:
+                    orig = await session.get(LedgerTransaction, body.original_transaction_id)
+                    if orig is None:
+                        raise NotFoundError("TRANSACTION_NOT_FOUND", "Original transaction not found.")
+                    resolved_minor = resolve_minor_from_input(body.amount_minor, body.amount, orig.currency)
+                elif body.amount_minor is not None:
+                    resolved_minor = validate_positive_minor(body.amount_minor)
+                else:
+                    resolved_minor = resolve_minor_from_input(None, None, "INR")
                 code, payload = await execute_refund(
                     session,
                     actor=actor,
                     idempotency_key=idempotency_key,
                     original_transaction_id=body.original_transaction_id,
-                    amount_minor=body.amount_minor,
+                    amount_minor=resolved_minor,
                     reason=body.reason,
                 )
                 await session.commit()

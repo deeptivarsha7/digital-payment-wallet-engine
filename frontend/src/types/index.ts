@@ -30,6 +30,8 @@ export interface WalletLimits {
   require_step_up_above_minor: number;
   daily_spent_minor?: number;
   monthly_spent_minor?: number;
+  remaining_daily_minor?: number;
+  remaining_monthly_minor?: number;
   daily_spent_formatted?: string;
   monthly_spent_formatted?: string;
 }
@@ -41,12 +43,14 @@ export interface Wallet {
   currency: string;
   label: string;
   is_default: boolean;
-  status: "ACTIVE" | "FROZEN" | "SUSPENDED" | "CLOSED";
+  status: "ACTIVE" | "FROZEN" | "REVIEW" | "SUSPENDED" | "CLOSED";
   frozen_reason?: string | null;
   frozen_by?: "OWNER" | "ADMIN" | "SYSTEM" | null;
   available_balance_minor: number;
   held_balance_minor: number;
   total_balance_minor: number;
+  ledger_balance_minor?: number;
+  as_of?: string;
   available_formatted: string;
   held_formatted: string;
   total_formatted: string;
@@ -317,12 +321,116 @@ export interface MerchantItem {
   category: string;
   currency?: string;
   static_qr_payload?: string;
+  webhook_url?: string | null;
+  webhook_key_version?: number;
+  has_webhook_secret?: boolean;
   status: string;
   wallet_id: string;
   owner_user_id: string;
   is_mine: boolean;
   wallet?: Wallet | null;
   created_at: string;
+}
+
+export interface PaymentIntentItem {
+  id: string;
+  reference: string;
+  merchant_id: string;
+  merchant_code?: string | null;
+  business_name?: string | null;
+  merchant_wallet_id: string;
+  customer_user_id?: string | null;
+  customer_wallet_id?: string | null;
+  hold_id?: string | null;
+  authorization_transaction_id?: string | null;
+  capture_transaction_id?: string | null;
+  amount_minor: number;
+  amount_formatted: string;
+  fee_minor: number;
+  fee_formatted: string;
+  fee_policy_version?: number | null;
+  currency: string;
+  order_reference?: string | null;
+  description?: string | null;
+  status: "CREATED" | "AUTHORIZED" | "CAPTURED" | "CANCELLED" | "EXPIRED";
+  expires_at: string;
+  authorized_at?: string | null;
+  captured_at?: string | null;
+  cancelled_at?: string | null;
+  created_at: string;
+}
+
+export interface NotificationPreferenceItem {
+  user_id: string;
+  in_app_enabled: boolean;
+  email_enabled: boolean;
+  sms_enabled: boolean;
+  security_alerts_only: boolean;
+  updated_at?: string | null;
+}
+
+export interface SupportCaseNoteItem {
+  id: string;
+  case_id: string;
+  author_user_id: string;
+  author_name: string;
+  author_role: string;
+  body: string;
+  is_internal: boolean;
+  created_at: string;
+}
+
+export interface SupportCaseItem {
+  id: string;
+  reference: string;
+  user_id: string;
+  transaction_id?: string | null;
+  subject: string;
+  category: string;
+  priority: "LOW" | "NORMAL" | "HIGH" | "URGENT";
+  status: "OPEN" | "IN_PROGRESS" | "WAITING_CUSTOMER" | "RESOLVED" | "CLOSED";
+  assigned_to_user_id?: string | null;
+  assignee_name?: string | null;
+  customer_name?: string;
+  customer_masked_email?: string;
+  created_at: string;
+  updated_at: string;
+  resolved_at?: string | null;
+  notes?: SupportCaseNoteItem[];
+}
+
+export interface FeePolicyItem {
+  id: string;
+  policy_version: number;
+  operation_type: string;
+  currency: string;
+  flat_fee_minor: number;
+  fee_bps: number;
+  min_fee_minor: number;
+  max_fee_minor?: number | null;
+  is_active: boolean;
+  description: string;
+  created_at: string;
+}
+
+export interface ReconciliationCheckpointItem {
+  id: string;
+  provider_name: string;
+  last_window_end: string;
+  last_provider_ref?: string | null;
+  last_run_id?: string | null;
+  updated_at: string;
+}
+
+export interface WorkerHeartbeatItem {
+  worker_name: string;
+  status: string;
+  is_stale: boolean;
+  last_heartbeat_at: string;
+  last_success_at?: string | null;
+  last_error?: string | null;
+  processed_count: number;
+  queue_depth: number;
 }
 
 export interface NotificationItem {

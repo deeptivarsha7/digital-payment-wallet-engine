@@ -322,6 +322,8 @@ async def evaluate_outgoing_risk(
         "step_up_verified": step_up_verified,
         "destination_wallet_id": str(destination_wallet_id) if destination_wallet_id else None,
         "request_id": request_id_ctx.get("-"),
+        "rule_version": "risk-v2",
+        "limit_policy_version": 1,
     }
     RISK_DECISIONS_TOTAL.labels(decision=decision.value, operation=operation).inc()
 
@@ -338,6 +340,8 @@ async def evaluate_outgoing_risk(
                 amount_minor=amount_minor,
                 currency=spec.code,
                 decision=decision.value,
+                rule_version="risk-v2",
+                limit_policy_version=1,
                 risk_score=score,
                 reason_codes=reason_codes,
                 metadata_json=meta,
@@ -364,6 +368,8 @@ async def evaluate_outgoing_risk(
         amount_minor=amount_minor,
         currency=spec.code,
         decision=decision.value,
+        rule_version="risk-v2",
+        limit_policy_version=1,
         risk_score=score,
         reason_codes=reason_codes,
         metadata_json=meta,

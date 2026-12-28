@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexora.core.database import get_db
 from nexora.core.enums import WalletFrozenBy, WalletStatus
 from nexora.core.exceptions import AuthorizationError, ConflictError, RiskRejectedError
-from nexora.core.money import validate_currency
+from nexora.core.money import StrictMoneyMinor, StrictNonNegMoneyMinor, validate_currency
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.wallet.models import Wallet
 from nexora.modules.wallet.service import (
@@ -35,10 +35,10 @@ class FreezeWalletRequest(BaseModel):
 
 
 class UpdateLimitsRequest(BaseModel):
-    per_transaction_limit_minor: int = Field(gt=0)
-    daily_limit_minor: int = Field(gt=0)
-    monthly_limit_minor: int = Field(gt=0)
-    require_step_up_above_minor: int = Field(ge=0)
+    per_transaction_limit_minor: StrictMoneyMinor
+    daily_limit_minor: StrictMoneyMinor
+    monthly_limit_minor: StrictMoneyMinor
+    require_step_up_above_minor: StrictNonNegMoneyMinor
 
 
 class RenameWalletRequest(BaseModel):
@@ -135,6 +135,8 @@ async def unfreeze_my_wallet(
     wallet = await get_owned_wallet(db, wallet_id=wallet_id, user_id=auth.user.id)
     if wallet.status == WalletStatus.ACTIVE.value:
         return await serialize_wallet(db, wallet)
+    if wallet.status == WalletStatus.REVIEW.value:
+        raise AuthorizationError("ADMIN_REVIEW_REQUIRED", "Wallets under compliance review cannot be self-unfrozen.")
     if wallet.status == WalletStatus.SUSPENDED.value:
         raise AuthorizationError("ADMIN_UNFREEZE_REQUIRED", "Suspended wallets require administrator review.")
     if wallet.frozen_by in (WalletFrozenBy.ADMIN.value, WalletFrozenBy.SYSTEM.value):

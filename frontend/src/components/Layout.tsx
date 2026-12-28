@@ -11,6 +11,7 @@ import {
   CreditCard,
   Globe,
   LayoutDashboard,
+  LifeBuoy,
   LogOut,
   Menu,
   QrCode,
@@ -176,7 +177,12 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
             </NavLink>
             <NavLink to="/disputes" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
               <span style={{ display: "flex", alignItems: "center", gap: 9 }}>
-                <ShieldAlert size={16} /> Help & Disputes
+                <ShieldAlert size={16} /> Transaction Disputes
+              </span>
+            </NavLink>
+            <NavLink to="/support" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
+              <span style={{ display: "flex", alignItems: "center", gap: 9 }}>
+                <LifeBuoy size={16} /> Help & Support Desk
               </span>
             </NavLink>
           </nav>

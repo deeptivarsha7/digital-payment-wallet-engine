@@ -73,6 +73,12 @@ WEBHOOK_EVENTS_TOTAL = Counter(
     ["status", "operation_type"],
 )
 
+WORKER_HEARTBEAT_TIMESTAMP = Gauge(
+    "nexora_worker_heartbeat_unix_seconds",
+    "Last recorded Unix timestamp heartbeat per background worker",
+    ["worker_name"],
+)
+
 
 def metrics_payload() -> tuple[bytes, str]:
     return generate_latest(), CONTENT_TYPE_LATEST

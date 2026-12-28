@@ -1,8 +1,11 @@
+import csv
+import hashlib
+import io
 import secrets
 import uuid
 
-from fastapi import APIRouter, Depends, Header
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, Header, Query
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,12 +22,19 @@ from nexora.core.enums import (
     WalletStatus,
 )
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
-from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.money import (
+    StrictMoneyMinor,
+    format_minor,
+    resolve_minor_from_input,
+    validate_currency,
+    validate_positive_minor,
+)
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.analytics.budget_alerts import evaluate_budget_thresholds
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.auth.pin_service import require_payment_pin_if_enabled
+from nexora.modules.fees.service import calculate_fee_for_operation
 from nexora.modules.idempotency.service import acquire_idempotency, complete_idempotency
 from nexora.modules.ledger.service import (
     LedgerLeg,
@@ -56,7 +66,8 @@ class RegisterMerchantRequest(BaseModel):
 
 
 class CreatePaymentLinkRequest(BaseModel):
-    amount_minor: int | None = Field(default=None, gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     description: str | None = Field(default=None, max_length=255)
 
@@ -66,13 +77,15 @@ class PayMerchantRequest(BaseModel):
     merchant_code: str | None = None
     payment_link_reference: str | None = None
     source_wallet_id: uuid.UUID | None = None
-    amount_minor: int | None = Field(default=None, gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     description: str | None = Field(default=None, max_length=255)
 
 
 class SettleMerchantRequest(BaseModel):
-    amount_minor: int = Field(gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
 
 
 @merchants_router.get("")
@@ -97,6 +110,9 @@ async def list_merchants(
                 "category": m.category,
                 "currency": wallet.currency if wallet else "INR",
                 "static_qr_payload": f"nxpay://pay?mc={m.merchant_code}&cu={wallet.currency if wallet else 'INR'}",
+                "webhook_url": m.webhook_url,
+                "webhook_key_version": m.webhook_key_version,
+                "has_webhook_secret": bool(m.webhook_secret_hash),
                 "status": m.status,
                 "wallet_id": str(m.wallet_id),
                 "owner_user_id": str(m.owner_user_id),
@@ -239,13 +255,18 @@ async def create_payment_link(
     if merchant.owner_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
         raise AuthorizationError("FORBIDDEN", "Only the merchant owner can create payment links.")
     spec = validate_currency(body.currency)
+    resolved_link_minor = (
+        resolve_minor_from_input(body.amount_minor, body.amount, spec.code)
+        if (body.amount_minor is not None or body.amount is not None)
+        else None
+    )
     ref = generate_reference("MPL")
-    amt_part = f"&am={body.amount_minor}" if body.amount_minor else ""
+    amt_part = f"&am={resolved_link_minor}" if resolved_link_minor else ""
     qr_payload = f"nxpay://pay?mc={merchant.merchant_code}&ref={ref}&cu={spec.code}{amt_part}"
     link = MerchantPaymentLink(
         merchant_id=merchant.id,
         reference=ref,
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_link_minor,
         currency=spec.code,
         description=body.description or f"Pay {merchant.business_name}",
         qr_payload=qr_payload,
@@ -285,14 +306,14 @@ async def settle_merchant_wallet(
     wallet = await db.get(Wallet, merchant.wallet_id)
     if wallet is None:
         raise NotFoundError("WALLET_NOT_FOUND", "Merchant wallet not found.")
-    validate_positive_minor(body.amount_minor)
+    resolved_settle_minor = resolve_minor_from_input(body.amount_minor, body.amount, wallet.currency)
 
     idem = await acquire_idempotency(
         db,
         user_id=auth.user.id,
         operation="MERCHANT_SETTLEMENT",
         idempotency_key=idempotency_key,
-        payload={"merchant_id": str(merchant_id), "amount_minor": body.amount_minor},
+        payload={"merchant_id": str(merchant_id), "amount_minor": resolved_settle_minor},
     )
     if not idem.is_new and idem.replay_body is not None:
         return JSONResponse(
@@ -305,7 +326,7 @@ async def settle_merchant_wallet(
         user_id=auth.user.id,
         wallet=wallet,
         operation="MERCHANT_SETTLEMENT",
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_settle_minor,
         currency=wallet.currency,
         step_up_verified=auth.step_up_verified,
         enforce=True,
@@ -321,18 +342,18 @@ async def settle_merchant_wallet(
         tx_type=TransactionType.MERCHANT_SETTLEMENT,
         status=TransactionStatus.SUCCEEDED,
         currency=wallet.currency,
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_settle_minor,
         legs=[
             LedgerLeg(
                 account_id=m_avail.id,
                 entry_type=EntryType.DEBIT,
-                amount_minor=body.amount_minor,
+                amount_minor=resolved_settle_minor,
                 description=f"Merchant settlement payout {bank_ref}",
             ),
             LedgerLeg(
                 account_id=clearing.id,
                 entry_type=EntryType.CREDIT,
-                amount_minor=body.amount_minor,
+                amount_minor=resolved_settle_minor,
                 description=f"Simulated external bank settlement {bank_ref}",
             ),
         ],
@@ -348,7 +369,7 @@ async def settle_merchant_wallet(
     settlement = MerchantSettlement(
         merchant_id=merchant.id,
         transaction_id=tx.id,
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_settle_minor,
         currency=wallet.currency,
         bank_reference=bank_ref,
         status="SUCCEEDED",
@@ -359,8 +380,8 @@ async def settle_merchant_wallet(
         "transaction_id": str(tx.id),
         "reference": tx.reference,
         "bank_reference": bank_ref,
-        "amount_minor": body.amount_minor,
-        "amount_formatted": format_minor(body.amount_minor, wallet.currency),
+        "amount_minor": resolved_settle_minor,
+        "amount_formatted": format_minor(resolved_settle_minor, wallet.currency),
         "currency": wallet.currency,
         "status": "SUCCEEDED",
         "idempotent_replay": False,
@@ -408,6 +429,97 @@ async def list_merchant_settlements(
             for s in res.scalars().all()
         ]
     }
+
+
+@merchants_router.post("/{merchant_id}/webhook-secret/rotate")
+async def rotate_merchant_webhook_secret(
+    merchant_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Rotate merchant HMAC webhook signing key and reveal the raw secret once."""
+    merchant = await db.get(Merchant, merchant_id)
+    if merchant is None:
+        raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
+    if merchant.owner_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
+        raise AuthorizationError("FORBIDDEN", "Not authorized to rotate webhook secret for this merchant.")
+
+    raw_secret = f"whsec_{secrets.token_hex(24)}"
+    secret_hash = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+    next_version = 1 if merchant.webhook_secret_hash is None else (merchant.webhook_key_version + 1)
+    merchant.webhook_secret_hash = secret_hash
+    merchant.webhook_key_version = next_version
+
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.role.value,
+        action="MERCHANT_WEBHOOK_SECRET_ROTATED",
+        target_type="MERCHANT",
+        target_id=str(merchant.id),
+        new_state={"webhook_key_version": next_version, "secret_prefix": raw_secret[:12]},
+    )
+    await db.commit()
+    return {
+        "merchant_id": str(merchant.id),
+        "webhook_key_version": next_version,
+        "webhook_secret": raw_secret,
+        "secret_prefix": raw_secret[:12],
+        "notice": "Store this webhook secret securely; it will not be displayed again.",
+    }
+
+
+@merchants_router.get("/{merchant_id}/reports/settlements")
+async def export_merchant_settlements_report(
+    merchant_id: uuid.UUID,
+    format: str = Query(default="csv", pattern="^(csv|json)$"),
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Export merchant settlements report in CSV or JSON format."""
+    merchant = await db.get(Merchant, merchant_id)
+    if merchant is None:
+        raise NotFoundError("MERCHANT_NOT_FOUND", "Merchant not found.")
+    if merchant.owner_user_id != auth.user.id and auth.role not in ADMIN_ROLES:
+        raise AuthorizationError("FORBIDDEN", "Not authorized to export reports for this merchant.")
+
+    res = await db.execute(
+        select(MerchantSettlement)
+        .where(MerchantSettlement.merchant_id == merchant.id)
+        .order_by(MerchantSettlement.created_at.desc())
+        .limit(500)
+    )
+    rows = list(res.scalars().all())
+    if format == "json":
+        return {
+            "merchant_id": str(merchant.id),
+            "merchant_code": merchant.merchant_code,
+            "count": len(rows),
+            "items": [
+                {
+                    "id": str(s.id),
+                    "transaction_id": str(s.transaction_id),
+                    "bank_reference": s.bank_reference,
+                    "currency": s.currency,
+                    "amount_minor": s.amount_minor,
+                    "amount_formatted": format_minor(s.amount_minor, s.currency),
+                    "status": s.status,
+                    "created_at": s.created_at.isoformat(),
+                }
+                for s in rows
+            ],
+        }
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["settlement_id", "transaction_id", "bank_reference", "currency", "amount_minor", "status", "created_at"])
+    for s in rows:
+        writer.writerow([str(s.id), str(s.transaction_id), s.bank_reference, s.currency, s.amount_minor, s.status, s.created_at.isoformat()])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="merchant_{merchant.merchant_code}_settlements.csv"'},
+    )
 
 
 @merchant_payments_router.post("", status_code=201)
@@ -482,9 +594,10 @@ async def pay_merchant(
                         f"Merchant accepts {merchant_wallet.currency}, not {spec.code}.",
                     )
 
-                amount_minor = link.amount_minor if (link and link.amount_minor) else body.amount_minor
-                if amount_minor is None:
-                    raise ValidationError("AMOUNT_REQUIRED", "Amount in minor units is required.")
+                if link and link.amount_minor:
+                    amount_minor = link.amount_minor
+                else:
+                    amount_minor = resolve_minor_from_input(body.amount_minor, body.amount, spec.code)
                 validate_positive_minor(amount_minor)
 
                 payer_wallet = (
@@ -507,8 +620,40 @@ async def pay_merchant(
                     enforce=True,
                 )
 
+                fee_minor, fee_policy_version = await calculate_fee_for_operation(
+                    session,
+                    operation_type="MERCHANT_PAYMENT",
+                    currency=spec.code,
+                    amount_minor=amount_minor,
+                )
+                net_merchant_minor = amount_minor - fee_minor
+
                 payer_avail, _ = await get_wallet_accounts(session, payer_wallet.id)
                 merch_avail, _ = await get_wallet_accounts(session, merchant_wallet.id)
+                payment_legs: list[LedgerLeg] = [
+                    LedgerLeg(
+                        account_id=payer_avail.id,
+                        entry_type=EntryType.DEBIT,
+                        amount_minor=amount_minor,
+                        description=f"Merchant payment to {merchant.business_name}",
+                    ),
+                    LedgerLeg(
+                        account_id=merch_avail.id,
+                        entry_type=EntryType.CREDIT,
+                        amount_minor=net_merchant_minor,
+                        description=f"Merchant receipt from {auth.user.full_name}",
+                    ),
+                ]
+                if fee_minor > 0:
+                    sys_accts = await ensure_system_accounts(session, spec.code, shard_key=merchant_wallet.id)
+                    payment_legs.append(
+                        LedgerLeg(
+                            account_id=sys_accts[LedgerAccountType.SYSTEM_FEE_REVENUE].id,
+                            entry_type=EntryType.CREDIT,
+                            amount_minor=fee_minor,
+                            description=f"Merchant fee revenue (v{fee_policy_version})",
+                        )
+                    )
 
                 desc = body.description or (link.description if link else f"Payment to {merchant.business_name}")
                 tx = await post_double_entry_transaction(
@@ -516,21 +661,9 @@ async def pay_merchant(
                     tx_type=TransactionType.MERCHANT_PAYMENT,
                     status=TransactionStatus.SUCCEEDED,
                     currency=spec.code,
-                    amount_minor=amount_minor,
-                    legs=[
-                        LedgerLeg(
-                            account_id=payer_avail.id,
-                            entry_type=EntryType.DEBIT,
-                            amount_minor=amount_minor,
-                            description=f"Merchant payment to {merchant.business_name}",
-                        ),
-                        LedgerLeg(
-                            account_id=merch_avail.id,
-                            entry_type=EntryType.CREDIT,
-                            amount_minor=amount_minor,
-                            description=f"Merchant receipt from {auth.user.full_name}",
-                        ),
-                    ],
+                    amount_minor=net_merchant_minor,
+                    fee_minor=fee_minor,
+                    legs=payment_legs,
                     initiator_user_id=auth.user.id,
                     source_wallet_id=payer_wallet.id,
                     destination_wallet_id=merchant_wallet.id,
@@ -542,6 +675,8 @@ async def pay_merchant(
                         "merchant_name": merchant.business_name,
                         "payment_link_reference": link.reference if link else None,
                         "risk_assessment_id": str(risk_res.assessment.id),
+                        "gross_amount_minor": amount_minor,
+                        "fee_policy_version": fee_policy_version,
                     },
                     actor_id=auth.user.id,
                     transition_reason="Merchant payment committed",
@@ -577,6 +712,9 @@ async def pay_merchant(
                     "business_name": merchant.business_name,
                     "currency": tx.currency,
                     "amount_minor": tx.amount_minor,
+                    "gross_amount_minor": amount_minor,
+                    "fee_minor": fee_minor,
+                    "fee_policy_version": fee_policy_version or None,
                     "amount_formatted": format_minor(tx.amount_minor, tx.currency),
                     "status": tx.status,
                     "created_at": tx.created_at.isoformat(),

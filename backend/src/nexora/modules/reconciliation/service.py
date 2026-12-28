@@ -26,7 +26,28 @@ from nexora.modules.provider_sim.service import (
     apply_provider_funding_settlement,
     apply_provider_withdrawal_settlement,
 )
-from nexora.modules.reconciliation.models import ReconciliationDiscrepancy, ReconciliationRun
+from nexora.modules.reconciliation.models import (
+    ReconciliationCheckpoint,
+    ReconciliationDiscrepancy,
+    ReconciliationRun,
+)
+
+
+def _compute_discrepancy_severity(
+    discrepancy_type: str,
+    provider_amount_minor: int | None,
+    internal_amount_minor: int | None,
+) -> str:
+    if discrepancy_type in (
+        DiscrepancyType.AMOUNT_MISMATCH.value,
+        DiscrepancyType.MISSING_INTERNAL.value,
+        DiscrepancyType.MISSING_PROVIDER.value,
+    ):
+        return "HIGH"
+    amt = provider_amount_minor or internal_amount_minor or 0
+    if amt >= 1_000_000:
+        return "HIGH"
+    return "MEDIUM"
 
 
 async def _insert_open_discrepancy_if_absent(
@@ -43,6 +64,9 @@ async def _insert_open_discrepancy_if_absent(
     currency: str,
 ) -> None:
     """Persist an OPEN discrepancy idempotently under concurrent reconciliation runs."""
+    severity = _compute_discrepancy_severity(
+        discrepancy_type, provider_amount_minor, internal_amount_minor
+    )
     stmt = (
         pg_insert(ReconciliationDiscrepancy)
         .values(
@@ -56,6 +80,7 @@ async def _insert_open_discrepancy_if_absent(
             provider_amount_minor=provider_amount_minor,
             internal_amount_minor=internal_amount_minor,
             currency=currency,
+            severity=severity,
             resolution_status=DiscrepancyResolutionStatus.OPEN.value,
             created_at=datetime.now(UTC),
         )
@@ -97,6 +122,7 @@ async def run_reconciliation(
     # Keyset-paginated scan of ProviderTransaction -> indexed bulk lookup of LedgerTransaction & OPEN discrepancies
     last_created_at: datetime | None = None
     last_id: uuid.UUID | None = None
+    last_provider_ref: str | None = None
 
     while True:
         ptx_stmt = select(ProviderTransaction)
@@ -119,6 +145,7 @@ async def run_reconciliation(
 
         last_created_at = batch_ptxs[-1].created_at
         last_id = batch_ptxs[-1].id
+        last_provider_ref = batch_ptxs[-1].provider_reference
         batch_refs = [ptx.provider_reference for ptx in batch_ptxs]
 
         itx_res = await session.execute(
@@ -430,6 +457,28 @@ async def run_reconciliation(
         ).scalar_one()
     )
     RECON_OPEN_DISCREPANCIES.set(open_count)
+
+    checkpoint_stmt = (
+        pg_insert(ReconciliationCheckpoint)
+        .values(
+            id=uuid.uuid4(),
+            provider_name="SIMULATED_RAIL",
+            last_window_end=run.completed_at,
+            last_provider_ref=last_provider_ref,
+            last_run_id=run.id,
+            updated_at=run.completed_at,
+        )
+        .on_conflict_do_update(
+            index_elements=["provider_name"],
+            set_={
+                "last_window_end": run.completed_at,
+                "last_provider_ref": func.coalesce(last_provider_ref, ReconciliationCheckpoint.last_provider_ref),
+                "last_run_id": run.id,
+                "updated_at": run.completed_at,
+            },
+        )
+    )
+    await session.execute(checkpoint_stmt)
 
     await record_audit_log(
         session,

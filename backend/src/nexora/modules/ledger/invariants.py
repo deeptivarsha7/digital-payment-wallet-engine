@@ -265,7 +265,88 @@ def validate_posting_template(
             raise LedgerInvariantError("FX_BUY credit must target destination_wallet_id WALLET_AVAILABLE.")
         return PostingPhase.FX_BUY
 
+    if tx_type == TransactionType.HOLD:
+        if source_wallet_id is None:
+            raise LedgerInvariantError("HOLD requires source_wallet_id.")
+        if fee_minor != 0:
+            raise LedgerInvariantError("HOLD phase must keep fee_minor == 0.")
+        if any(
+            acct.account_type != LedgerAccountType.WALLET_AVAILABLE.value or acct.wallet_id != source_wallet_id
+            for acct, _ in debit_legs
+        ) or any(
+            acct.account_type != LedgerAccountType.WALLET_HELD.value or acct.wallet_id != source_wallet_id
+            for acct, _ in credit_legs
+        ):
+            raise LedgerInvariantError("HOLD must debit source WALLET_AVAILABLE and credit source WALLET_HELD.")
+        return PostingPhase.HOLD
+
+    if tx_type == TransactionType.HOLD_CAPTURE:
+        if (
+            related_transaction_id is None
+            or source_wallet_id is None
+            or destination_wallet_id is None
+            or source_wallet_id == destination_wallet_id
+        ):
+            raise LedgerInvariantError("HOLD_CAPTURE requires related authorization TX and distinct wallets.")
+        if any(
+            acct.account_type != LedgerAccountType.WALLET_HELD.value or acct.wallet_id != source_wallet_id
+            for acct, _ in debit_legs
+        ):
+            raise LedgerInvariantError("HOLD_CAPTURE must debit source WALLET_HELD.")
+        principal_credits = [
+            (acct, amt)
+            for acct, amt in credit_legs
+            if acct.account_type != LedgerAccountType.SYSTEM_FEE_REVENUE.value
+        ]
+        if not principal_credits or any(
+            acct.account_type != LedgerAccountType.WALLET_AVAILABLE.value
+            or acct.wallet_id != destination_wallet_id
+            for acct, _ in principal_credits
+        ):
+            raise LedgerInvariantError("HOLD_CAPTURE principal credit must target destination WALLET_AVAILABLE.")
+        if sum(amt for _, amt in principal_credits) != amount_minor:
+            raise LedgerInvariantError("HOLD_CAPTURE credit must match net principal amount_minor.")
+        return PostingPhase.CAPTURE
+
+    if tx_type == TransactionType.HOLD_RELEASE:
+        if related_transaction_id is None or source_wallet_id is None:
+            raise LedgerInvariantError("HOLD_RELEASE requires related authorization TX and source_wallet_id.")
+        if fee_minor != 0:
+            raise LedgerInvariantError("HOLD_RELEASE must keep fee_minor == 0.")
+        if any(
+            acct.account_type != LedgerAccountType.WALLET_HELD.value or acct.wallet_id != source_wallet_id
+            for acct, _ in debit_legs
+        ) or any(
+            acct.account_type != LedgerAccountType.WALLET_AVAILABLE.value or acct.wallet_id != source_wallet_id
+            for acct, _ in credit_legs
+        ):
+            raise LedgerInvariantError("HOLD_RELEASE must debit source WALLET_HELD and credit source WALLET_AVAILABLE.")
+        return PostingPhase.RELEASE
+
     if tx_type == TransactionType.ADJUSTMENT:
+        if fee_minor != 0:
+            raise LedgerInvariantError("ADJUSTMENT must keep fee_minor == 0.")
+        is_credit_adj = (
+            destination_wallet_id is not None
+            and all(acct.account_type == LedgerAccountType.SYSTEM_ADJUSTMENT.value for acct, _ in debit_legs)
+            and all(
+                acct.account_type == LedgerAccountType.WALLET_AVAILABLE.value
+                and acct.wallet_id == destination_wallet_id
+                for acct, _ in credit_legs
+            )
+        )
+        is_debit_adj = (
+            source_wallet_id is not None
+            and all(
+                acct.account_type == LedgerAccountType.WALLET_AVAILABLE.value and acct.wallet_id == source_wallet_id
+                for acct, _ in debit_legs
+            )
+            and all(acct.account_type == LedgerAccountType.SYSTEM_ADJUSTMENT.value for acct, _ in credit_legs)
+        )
+        if not (is_credit_adj or is_debit_adj):
+            raise LedgerInvariantError(
+                "ADJUSTMENT must move funds strictly between SYSTEM_ADJUSTMENT and target WALLET_AVAILABLE."
+            )
         return PostingPhase.ADJUSTMENT
 
     raise LedgerInvariantError(f"Unsupported transaction type '{tx_type.value}' for double-entry posting.")

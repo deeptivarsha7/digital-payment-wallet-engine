@@ -1,9 +1,11 @@
+import csv
+import io
 import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, Query
-from fastapi.responses import JSONResponse
-from sqlalchemy import case, func, or_, select
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexora.core.config import get_settings
@@ -15,10 +17,13 @@ from nexora.core.enums import (
     DiscrepancyResolutionStatus,
     DisputeStatus,
     EntryType,
+    LedgerAccountType,
     OutboxStatus,
     TransactionStatus,
+    TransactionType,
     UserRole,
     WalletFrozenBy,
+    WalletStatus,
 )
 from nexora.core.exceptions import (
     AuthorizationError,
@@ -28,16 +33,20 @@ from nexora.core.exceptions import (
     RiskRejectedError,
     ValidationError,
 )
-from nexora.core.money import format_minor
+from nexora.core.money import format_minor, validate_positive_minor
+from nexora.core.pagination import decode_cursor, encode_cursor
 from nexora.modules.admin.models import AdminApprovalRequest
 from nexora.modules.admin.schemas import (
     AdminUpdateLimitsBody,
+    AssignDiscrepancyBody,
     CreateAdminApprovalBody,
+    CreateFeePolicyBody,
     DecideAdminApprovalBody,
     ResolveDiscrepancyBody,
     ResolveDisputeBody,
     ReverseTransactionBody,
     ReviewRiskBody,
+    RollbackFeePolicyBody,
     ToggleKafkaOutageBody,
     UpdateMerchantStatusBody,
     UpdateUserKycBody,
@@ -48,13 +57,29 @@ from nexora.modules.audit.models import AuditLog
 from nexora.modules.audit.service import record_audit_log
 from nexora.modules.auth.dependencies import AuthContext, require_roles
 from nexora.modules.dispute.models import Dispute
+from nexora.modules.fees.models import FeePolicy
+from nexora.modules.fees.service import (
+    create_fee_policy_version,
+    rollback_fee_policy_version,
+    serialize_fee_policy,
+)
 from nexora.modules.idempotency.service import purge_expired_idempotency_records
 from nexora.modules.ledger.models import LedgerEntry, LedgerTransaction
-from nexora.modules.ledger.service import transition_transaction_status
+from nexora.modules.ledger.service import (
+    LedgerLeg,
+    ensure_system_accounts,
+    get_wallet_accounts,
+    post_double_entry_transaction,
+    transition_transaction_status,
+)
 from nexora.modules.merchant.models import Merchant
-from nexora.modules.outbox.models import OutboxEvent
+from nexora.modules.outbox.models import OutboxEvent, WorkerHeartbeat
 from nexora.modules.outbox.worker import flush_outbox_batch, outbox_dispatcher
-from nexora.modules.reconciliation.models import ReconciliationDiscrepancy, ReconciliationRun
+from nexora.modules.reconciliation.models import (
+    ReconciliationCheckpoint,
+    ReconciliationDiscrepancy,
+    ReconciliationRun,
+)
 from nexora.modules.reconciliation.service import resolve_discrepancy, run_reconciliation
 from nexora.modules.refund.models import Refund
 from nexora.modules.refund.service import execute_refund
@@ -216,25 +241,57 @@ async def admin_list_users(
             .limit(limit)
         )
     users = (await db.execute(stmt)).scalars().all()
+    is_support_only = auth.role == UserRole.SUPPORT_AGENT
     items = []
     for u in users:
         w_res = await db.execute(select(Wallet).where(Wallet.user_id == u.id))
-        wallets = [await serialize_wallet(db, w) for w in w_res.scalars().all()]
-        items.append(
-            {
-                "id": str(u.id),
-                "email": u.email,
-                "phone": u.phone,
-                "full_name": u.full_name,
-                "role": u.role,
-                "status": u.status,
-                "kyc_tier": u.kyc_tier,
-                "email_verified": u.email_verified,
-                "phone_verified": u.phone_verified,
-                "created_at": u.created_at.isoformat(),
-                "wallets": wallets,
-            }
-        )
+        wallet_rows = list(w_res.scalars().all())
+        if is_support_only:
+            local, _, dom = u.email.partition("@")
+            masked_email = f"{local[:2]}***@{dom}" if local and dom else u.email
+            masked_phone = f"***{u.phone[-4:]}" if u.phone and len(u.phone) >= 4 else "***"
+            items.append(
+                {
+                    "id": str(u.id),
+                    "email": masked_email,
+                    "masked_email": masked_email,
+                    "phone": masked_phone,
+                    "full_name": u.full_name,
+                    "role": u.role,
+                    "status": u.status,
+                    "kyc_tier": u.kyc_tier,
+                    "email_verified": u.email_verified,
+                    "phone_verified": u.phone_verified,
+                    "created_at": u.created_at.isoformat(),
+                    "wallets": [
+                        {
+                            "id": str(w.id),
+                            "wallet_reference": w.wallet_reference,
+                            "currency": w.currency,
+                            "label": w.label,
+                            "status": w.status,
+                        }
+                        for w in wallet_rows
+                    ],
+                }
+            )
+        else:
+            wallets = [await serialize_wallet(db, w) for w in wallet_rows]
+            items.append(
+                {
+                    "id": str(u.id),
+                    "email": u.email,
+                    "phone": u.phone,
+                    "full_name": u.full_name,
+                    "role": u.role,
+                    "status": u.status,
+                    "kyc_tier": u.kyc_tier,
+                    "email_verified": u.email_verified,
+                    "phone_verified": u.phone_verified,
+                    "created_at": u.created_at.isoformat(),
+                    "wallets": wallets,
+                }
+            )
     return {"items": items}
 
 
@@ -358,6 +415,7 @@ async def admin_list_transactions(
     status: str | None = Query(default=None),
     tx_type: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=300),
     auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
@@ -376,7 +434,26 @@ async def admin_list_transactions(
                 LedgerTransaction.description.ilike(term, escape="\\"),
             )
         )
-    res = await db.execute(stmt.order_by(LedgerTransaction.created_at.desc()).limit(limit))
+    if cursor:
+        cur_dt, cur_id = decode_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                LedgerTransaction.created_at < cur_dt,
+                and_(LedgerTransaction.created_at == cur_dt, LedgerTransaction.id < cur_id),
+            )
+        )
+    rows = list(
+        (
+            await db.execute(
+                stmt.order_by(LedgerTransaction.created_at.desc(), LedgerTransaction.id.desc()).limit(limit + 1)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = encode_cursor(page[-1].created_at, page[-1].id) if has_more and page else None
     return {
         "items": [
             {
@@ -387,6 +464,7 @@ async def admin_list_transactions(
                 "currency": t.currency,
                 "amount_minor": t.amount_minor,
                 "amount_formatted": format_minor(t.amount_minor, t.currency),
+                "fee_minor": t.fee_minor,
                 "refunded_amount_minor": t.refunded_amount_minor,
                 "source_wallet_id": str(t.source_wallet_id) if t.source_wallet_id else None,
                 "destination_wallet_id": str(t.destination_wallet_id) if t.destination_wallet_id else None,
@@ -394,9 +472,91 @@ async def admin_list_transactions(
                 "description": t.description,
                 "created_at": t.created_at.isoformat(),
             }
-            for t in res.scalars().all()
-        ]
+            for t in page
+        ],
+        "next_cursor": next_cursor,
+        "has_more": has_more,
     }
+
+
+@router.get("/reports/transactions")
+async def admin_export_transactions_report(
+    format: str = Query(default="csv", pattern="^(csv|json)$"),
+    status: str | None = Query(default=None),
+    tx_type: str | None = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=2000),
+    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(LedgerTransaction)
+    if status:
+        stmt = stmt.where(LedgerTransaction.status == status.upper())
+    if tx_type:
+        stmt = stmt.where(LedgerTransaction.tx_type == tx_type.upper())
+    rows = list(
+        (
+            await db.execute(
+                stmt.order_by(LedgerTransaction.created_at.desc(), LedgerTransaction.id.desc()).limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if format == "json":
+        return {
+            "count": len(rows),
+            "items": [
+                {
+                    "id": str(t.id),
+                    "reference": t.reference,
+                    "tx_type": t.tx_type,
+                    "status": t.status,
+                    "currency": t.currency,
+                    "amount_minor": t.amount_minor,
+                    "fee_minor": t.fee_minor,
+                    "refunded_amount_minor": t.refunded_amount_minor,
+                    "external_reference": t.external_reference,
+                    "created_at": t.created_at.isoformat(),
+                }
+                for t in rows
+            ],
+        }
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "transaction_id",
+            "reference",
+            "tx_type",
+            "status",
+            "currency",
+            "amount_minor",
+            "fee_minor",
+            "refunded_amount_minor",
+            "external_reference",
+            "created_at",
+        ]
+    )
+    for t in rows:
+        writer.writerow(
+            [
+                str(t.id),
+                t.reference,
+                t.tx_type,
+                t.status,
+                t.currency,
+                t.amount_minor,
+                t.fee_minor,
+                t.refunded_amount_minor,
+                t.external_reference or "",
+                t.created_at.isoformat(),
+            ]
+        )
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="nexapay_transactions_report.csv"'},
+    )
 
 
 @router.get("/transactions/{transaction_id}")
@@ -749,12 +909,15 @@ async def admin_list_reconciliation_runs(
 @router.get("/reconciliation/discrepancies")
 async def admin_list_discrepancies(
     resolution_status: str | None = Query(default=None),
+    severity: str | None = Query(default=None),
     auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(ReconciliationDiscrepancy)
     if resolution_status:
         stmt = stmt.where(ReconciliationDiscrepancy.resolution_status == resolution_status.upper())
+    if severity:
+        stmt = stmt.where(ReconciliationDiscrepancy.severity == severity.upper())
     res = await db.execute(stmt.order_by(ReconciliationDiscrepancy.created_at.desc()).limit(100))
     return {
         "items": [
@@ -764,6 +927,8 @@ async def admin_list_discrepancies(
                 "provider_reference": d.provider_reference,
                 "internal_transaction_id": str(d.internal_transaction_id) if d.internal_transaction_id else None,
                 "discrepancy_type": d.discrepancy_type,
+                "severity": d.severity,
+                "assigned_to_user_id": str(d.assigned_to_user_id) if d.assigned_to_user_id else None,
                 "provider_status": d.provider_status,
                 "internal_status": d.internal_status,
                 "provider_amount_minor": d.provider_amount_minor,
@@ -776,6 +941,71 @@ async def admin_list_discrepancies(
             }
             for d in res.scalars().all()
         ]
+    }
+
+
+@router.get("/reconciliation/checkpoints")
+async def admin_list_reconciliation_checkpoints(
+    auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(select(ReconciliationCheckpoint).order_by(ReconciliationCheckpoint.updated_at.desc()))
+    return {
+        "items": [
+            {
+                "id": str(c.id),
+                "provider_name": c.provider_name,
+                "last_window_end": c.last_window_end.isoformat(),
+                "last_provider_ref": c.last_provider_ref,
+                "last_run_id": str(c.last_run_id) if c.last_run_id else None,
+                "updated_at": c.updated_at.isoformat(),
+            }
+            for c in res.scalars().all()
+        ]
+    }
+
+
+@router.patch("/reconciliation/discrepancies/{discrepancy_id}/assign")
+async def admin_assign_discrepancy(
+    discrepancy_id: uuid.UUID,
+    body: AssignDiscrepancyBody,
+    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin_step_up(auth)
+    disc = await db.get(ReconciliationDiscrepancy, discrepancy_id)
+    if disc is None:
+        raise NotFoundError("DISCREPANCY_NOT_FOUND", "Reconciliation discrepancy not found.")
+    if body.assigned_to_user_id is not None:
+        staff = await db.get(User, body.assigned_to_user_id)
+        if staff is None:
+            raise NotFoundError("USER_NOT_FOUND", "Assignee user not found.")
+    prev = {
+        "assigned_to_user_id": str(disc.assigned_to_user_id) if disc.assigned_to_user_id else None,
+        "severity": disc.severity,
+    }
+    disc.assigned_to_user_id = body.assigned_to_user_id
+    if body.severity is not None:
+        disc.severity = body.severity
+    await record_audit_log(
+        db,
+        actor_user_id=auth.user.id,
+        actor_role=auth.role.value,
+        action="RECONCILIATION_DISCREPANCY_ASSIGNED",
+        target_type="RECONCILIATION_DISCREPANCY",
+        target_id=str(disc.id),
+        previous_state=prev,
+        new_state={
+            "assigned_to_user_id": str(disc.assigned_to_user_id) if disc.assigned_to_user_id else None,
+            "severity": disc.severity,
+        },
+        ip_address=auth.ip_address,
+    )
+    await db.commit()
+    return {
+        "id": str(disc.id),
+        "assigned_to_user_id": str(disc.assigned_to_user_id) if disc.assigned_to_user_id else None,
+        "severity": disc.severity,
     }
 
 
@@ -1031,6 +1261,92 @@ async def admin_decide_approval(
             new_role = UserRole(str(req.payload_json["role"]))
             target.role = new_role.value
             exec_result = {"user_id": str(target.id), "role": target.role}
+        elif req.action == "WALLET_UNFREEZE":
+            w = await db.get(Wallet, uuid.UUID(req.target_id))
+            if w is None:
+                raise NotFoundError("WALLET_NOT_FOUND", "Wallet not found.")
+            await update_wallet_status(
+                db,
+                wallet=w,
+                new_status=WalletStatus.ACTIVE,
+                reason=f"{req.reason} (Dual-approved: {req.decision_note})",
+                actor_user_id=auth.user.id,
+                actor_role=auth.user.role,
+                frozen_by=WalletFrozenBy.ADMIN,
+            )
+            exec_result = {"wallet_id": str(w.id), "status": w.status}
+        elif req.action == "MANUAL_ADJUSTMENT":
+            w = await db.get(Wallet, uuid.UUID(req.target_id))
+            if w is None:
+                raise NotFoundError("WALLET_NOT_FOUND", "Wallet not found.")
+            p = req.payload_json
+            direction = str(p.get("direction", "CREDIT")).upper()
+            if direction not in ("CREDIT", "DEBIT"):
+                raise ValidationError("INVALID_ADJUSTMENT_DIRECTION", "direction must be CREDIT or DEBIT.")
+            adj_minor = validate_positive_minor(int(p["amount_minor"]))
+            currency = str(p.get("currency", w.currency)).upper()
+            if currency != w.currency:
+                raise ValidationError("CURRENCY_MISMATCH", f"Adjustment currency {currency} != wallet {w.currency}.")
+            sys_accts = await ensure_system_accounts(db, currency, shard_key=w.id)
+            sys_adj = sys_accts[LedgerAccountType.SYSTEM_ADJUSTMENT]
+            w_avail, _ = await get_wallet_accounts(db, w.id)
+            if direction == "CREDIT":
+                legs = [
+                    LedgerLeg(account_id=sys_adj.id, entry_type=EntryType.DEBIT, amount_minor=adj_minor, description=f"Manual credit adjustment: {req.reason}"),
+                    LedgerLeg(account_id=w_avail.id, entry_type=EntryType.CREDIT, amount_minor=adj_minor, description=f"Manual credit adjustment: {req.reason}"),
+                ]
+                src_wid, dst_wid = None, w.id
+            else:
+                legs = [
+                    LedgerLeg(account_id=w_avail.id, entry_type=EntryType.DEBIT, amount_minor=adj_minor, description=f"Manual debit adjustment: {req.reason}"),
+                    LedgerLeg(account_id=sys_adj.id, entry_type=EntryType.CREDIT, amount_minor=adj_minor, description=f"Manual debit adjustment: {req.reason}"),
+                ]
+                src_wid, dst_wid = w.id, None
+            adj_tx = await post_double_entry_transaction(
+                db,
+                tx_type=TransactionType.ADJUSTMENT,
+                status=TransactionStatus.SUCCEEDED,
+                currency=currency,
+                amount_minor=adj_minor,
+                fee_minor=0,
+                legs=legs,
+                initiator_user_id=auth.user.id,
+                source_wallet_id=src_wid,
+                destination_wallet_id=dst_wid,
+                category="TRANSFERS",
+                description=f"Dual-approved adjustment ({direction}): {req.reason}",
+                metadata={"approval_id": str(req.id), "direction": direction},
+                actor_id=auth.user.id,
+                transition_reason=f"Dual-approved by {auth.user.email}: {req.decision_note}",
+            )
+            exec_result = {"transaction_id": str(adj_tx.id), "reference": adj_tx.reference, "direction": direction, "amount_minor": adj_minor}
+        elif req.action == "FEE_POLICY_UPDATE":
+            p = req.payload_json
+            pol = await create_fee_policy_version(
+                db,
+                operation_type=str(p["operation_type"]),
+                currency=str(p.get("currency", "INR")),
+                flat_fee_minor=int(p.get("flat_fee_minor", 0)),
+                fee_bps=int(p.get("fee_bps", 0)),
+                min_fee_minor=int(p.get("min_fee_minor", 0)),
+                max_fee_minor=int(p["max_fee_minor"]) if p.get("max_fee_minor") is not None else None,
+                description=f"{req.reason} (Dual-approved: {req.decision_note})",
+                actor_user_id=auth.user.id,
+                actor_role=auth.user.role,
+            )
+            exec_result = serialize_fee_policy(pol)
+        elif req.action == "CONFIG_ROLLBACK":
+            p = req.payload_json
+            pol = await rollback_fee_policy_version(
+                db,
+                operation_type=str(p["operation_type"]),
+                currency=str(p.get("currency", "INR")),
+                target_version=int(p["target_version"]),
+                reason=f"{req.reason} (Dual-approved: {req.decision_note})",
+                actor_user_id=auth.user.id,
+                actor_role=auth.user.role,
+            )
+            exec_result = serialize_fee_policy(pol)
         req.status = AdminApprovalStatus.EXECUTED.value
 
     await record_audit_log(
@@ -1048,13 +1364,125 @@ async def admin_decide_approval(
     return {"id": str(req.id), "status": req.status, "result": exec_result}
 
 
+@router.get("/fee-policies")
+async def admin_list_fee_policies(
+    operation_type: str | None = Query(default=None),
+    currency: str | None = Query(default=None),
+    auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(FeePolicy)
+    if operation_type:
+        stmt = stmt.where(FeePolicy.operation_type == operation_type.strip().upper())
+    if currency:
+        stmt = stmt.where(FeePolicy.currency == currency.strip().upper())
+    rows = list(
+        (
+            await db.execute(
+                stmt.order_by(FeePolicy.operation_type.asc(), FeePolicy.currency.asc(), FeePolicy.policy_version.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {"items": [serialize_fee_policy(p) for p in rows]}
+
+
+@router.post("/fee-policies", status_code=201)
+async def admin_create_fee_policy(
+    body: CreateFeePolicyBody,
+    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin_step_up(auth)
+    pol = await create_fee_policy_version(
+        db,
+        operation_type=body.operation_type,
+        currency=body.currency,
+        flat_fee_minor=body.flat_fee_minor,
+        fee_bps=body.fee_bps,
+        min_fee_minor=body.min_fee_minor,
+        max_fee_minor=body.max_fee_minor,
+        description=body.description,
+        actor_user_id=auth.user.id,
+        actor_role=auth.role.value,
+    )
+    await db.commit()
+    return serialize_fee_policy(pol)
+
+
+@router.post("/fee-policies/rollback")
+async def admin_rollback_fee_policy(
+    body: RollbackFeePolicyBody,
+    auth: AuthContext = Depends(require_roles(*PRIVILEGED_FINANCE_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin_step_up(auth)
+    pol = await rollback_fee_policy_version(
+        db,
+        operation_type=body.operation_type,
+        currency=body.currency,
+        target_version=body.target_version,
+        reason=body.reason,
+        actor_user_id=auth.user.id,
+        actor_role=auth.role.value,
+    )
+    await db.commit()
+    return serialize_fee_policy(pol)
+
+
+@router.get("/workers")
+async def admin_list_workers(
+    auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    now = datetime.now(UTC)
+    rows = list((await db.execute(select(WorkerHeartbeat).order_by(WorkerHeartbeat.worker_name.asc()))).scalars().all())
+    return {
+        "items": [
+            {
+                "worker_name": w.worker_name,
+                "status": w.status,
+                "is_stale": (now - w.last_heartbeat_at).total_seconds() > 120,
+                "last_heartbeat_at": w.last_heartbeat_at.isoformat(),
+                "last_success_at": w.last_success_at.isoformat() if w.last_success_at else None,
+                "last_error": w.last_error,
+                "processed_count": w.processed_count,
+                "queue_depth": w.queue_depth,
+                "metadata": w.metadata_json,
+            }
+            for w in rows
+        ]
+    }
+
+
 @router.get("/audit-logs")
 async def admin_list_audit_logs(
+    action: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=300),
     auth: AuthContext = Depends(require_roles(*ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
-    res = await db.execute(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit))
+    stmt = select(AuditLog)
+    if action:
+        stmt = stmt.where(AuditLog.action == action.strip().upper())
+    if cursor:
+        cur_dt, cur_id = decode_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                AuditLog.created_at < cur_dt,
+                and_(AuditLog.created_at == cur_dt, AuditLog.id < cur_id),
+            )
+        )
+    rows = list(
+        (await db.execute(stmt.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(limit + 1)))
+        .scalars()
+        .all()
+    )
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = encode_cursor(page[-1].created_at, page[-1].id) if has_more and page else None
     return {
         "items": [
             {
@@ -1071,6 +1499,8 @@ async def admin_list_audit_logs(
                 "ip_address": a.ip_address,
                 "created_at": a.created_at.isoformat(),
             }
-            for a in res.scalars().all()
-        ]
+            for a in page
+        ],
+        "next_cursor": next_cursor,
+        "has_more": has_more,
     }

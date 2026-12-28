@@ -21,7 +21,12 @@ from nexora.core.enums import (
     WalletStatus,
 )
 from nexora.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
-from nexora.core.money import format_minor, validate_currency, validate_positive_minor
+from nexora.core.money import (
+    StrictMoneyMinor,
+    format_minor,
+    resolve_minor_from_input,
+    validate_currency,
+)
 from nexora.core.rate_limit import rate_limiter
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.funding.models import PaymentMethod
@@ -51,7 +56,8 @@ class CreatePaymentMethodRequest(BaseModel):
 class FundingRequest(BaseModel):
     wallet_id: uuid.UUID | None = None
     payment_method_id: uuid.UUID | None = None
-    amount_minor: int = Field(gt=0)
+    amount_minor: StrictMoneyMinor | None = None
+    amount: str | None = Field(default=None, min_length=1, max_length=32)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     method_type: PaymentMethodType = PaymentMethodType.BANK_ACCOUNT
     sim_mode: ProviderSimMode = ProviderSimMode.SUCCESS
@@ -192,7 +198,7 @@ async def initiate_funding(
     settings = get_settings()
     await rate_limiter.check_and_increment(f"funding:user:{auth.user.id}", limit=60, window_seconds=60)
     spec = validate_currency(body.currency)
-    validate_positive_minor(body.amount_minor)
+    resolved_amount_minor = resolve_minor_from_input(body.amount_minor, body.amount, spec.code)
 
     sim_enabled = settings.is_provider_simulator_enabled
     if not sim_enabled:
@@ -207,7 +213,7 @@ async def initiate_funding(
                 "Client-chosen simulation modes are disabled in production environments.",
             )
 
-    if body.amount_minor > settings.max_funding_per_tx_minor:
+    if resolved_amount_minor > settings.max_funding_per_tx_minor:
         raise ValidationError(
             "FUNDING_LIMIT_EXCEEDED",
             f"Single funding request exceeds maximum permitted limit ({format_minor(settings.max_funding_per_tx_minor, spec.code)}).",
@@ -266,7 +272,7 @@ async def initiate_funding(
             )
         ).scalar_one()
     )
-    if funded_today + body.amount_minor > kyc_daily_funding_cap:
+    if funded_today + resolved_amount_minor > kyc_daily_funding_cap:
         raise AuthorizationError(
             "KYC_FUNDING_LIMIT_EXCEEDED",
             f"Daily funding cap for KYC tier '{auth.user.kyc_tier}' reached.",
@@ -302,7 +308,7 @@ async def initiate_funding(
         tx_type=TransactionType.FUNDING,
         status=initial_status,
         currency=spec.code,
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_amount_minor,
         initiator_user_id=auth.user.id,
         destination_wallet_id=wallet.id,
         external_reference=provider_ref,
@@ -322,7 +328,7 @@ async def initiate_funding(
         provider_reference=provider_ref,
         operation_type="FUNDING",
         internal_transaction_id=tx.id,
-        amount_minor=body.amount_minor,
+        amount_minor=resolved_amount_minor,
         currency=spec.code,
         sim_mode=effective_mode,
     )
@@ -334,7 +340,7 @@ async def initiate_funding(
             provider_reference=provider_ref,
             event_type=f"FUNDING_{reported}",
             operation_type="FUNDING",
-            amount_minor=body.amount_minor,
+            amount_minor=resolved_amount_minor,
             currency=spec.code,
             status=reported,
             failure_reason="SIMULATED_BANK_DECLINE" if reported == "FAILED" else None,
@@ -381,7 +387,7 @@ async def initiate_funding(
             aggregate_id=provider_ref,
             payload={
                 "provider_reference": provider_ref,
-                "amount_minor": body.amount_minor,
+                "amount_minor": resolved_amount_minor,
                 "currency": spec.code,
                 "status": "SUCCEEDED",
                 "event_type": "FUNDING_SUCCEEDED",

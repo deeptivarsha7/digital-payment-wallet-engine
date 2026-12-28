@@ -38,8 +38,32 @@ class UserStatus(StrEnum):
 class WalletStatus(StrEnum):
     ACTIVE = "ACTIVE"
     FROZEN = "FROZEN"
+    REVIEW = "REVIEW"
     SUSPENDED = "SUSPENDED"
     CLOSED = "CLOSED"
+
+
+class PaymentIntentStatus(StrEnum):
+    CREATED = "CREATED"
+    AUTHORIZED = "AUTHORIZED"
+    CAPTURED = "CAPTURED"
+    CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
+
+
+class SupportCaseStatus(StrEnum):
+    OPEN = "OPEN"
+    IN_PROGRESS = "IN_PROGRESS"
+    WAITING_CUSTOMER = "WAITING_CUSTOMER"
+    RESOLVED = "RESOLVED"
+    CLOSED = "CLOSED"
+
+
+class SupportCasePriority(StrEnum):
+    LOW = "LOW"
+    NORMAL = "NORMAL"
+    HIGH = "HIGH"
+    URGENT = "URGENT"
 
 
 class AccountingCategory(StrEnum):
