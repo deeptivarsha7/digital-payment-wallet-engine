@@ -1,6 +1,6 @@
 # NexaPay (Nexora Engine) — REST & WebSocket API Specification
 
-Canonical machine-readable OpenAPI 3.1 contract exported to [openapi.json](file:///d:/DEEPTI/Projects/payment_system/docs/api/openapi.json). Interactive OpenAPI / Swagger UI is served automatically by FastAPI at `/docs` and ReDoc at `/redoc`.
+Canonical machine-readable OpenAPI 3.1 contract exported to [openapi.json](openapi.json). Interactive OpenAPI / Swagger UI is served automatically by FastAPI at `/docs` and ReDoc at `/redoc`.
 
 ## Versioned Endpoints (`/api/v1`)
 - **Auth & Security**: `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `POST /auth/ws-ticket`, `POST /auth/verify-otp`, `POST /auth/resend-otp`, `POST /auth/password-reset/request`, `POST /auth/password-reset/confirm`, `POST /auth/change-password`, `POST /auth/mfa/setup`, `POST /auth/mfa/enable`, `POST /auth/mfa/disable`, `POST /auth/pin/setup`, `POST /auth/pin/toggle`, `POST /auth/step-up`

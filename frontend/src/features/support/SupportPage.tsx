@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useState } from "react";
 import { LifeBuoy, MessageSquarePlus, Send } from "lucide-react";
 import { AppLayout } from "../../components/Layout";
 import { StatusBadge } from "../../components/StatusBadge";
+import { useAuth } from "../../context/AuthContext";
 import { apiRequest, ApiError } from "../../services/api";
 import type { SupportCaseItem } from "../../types";
 
 export const SupportPage: React.FC = () => {
+  const { realtimeVersion } = useAuth();
   const [cases, setCases] = useState<SupportCaseItem[]>([]);
   const [selected, setSelected] = useState<SupportCaseItem | null>(null);
   const [statusFilter, setStatusFilter] = useState("");
@@ -31,7 +33,7 @@ export const SupportPage: React.FC = () => {
 
   useEffect(() => {
     void loadCases();
-  }, [loadCases]);
+  }, [loadCases, realtimeVersion]);
 
   const openCase = async (caseId: string) => {
     setErr(null);

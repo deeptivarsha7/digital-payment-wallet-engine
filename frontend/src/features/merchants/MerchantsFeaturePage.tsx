@@ -19,7 +19,7 @@ import type {
 
 
 export const MerchantsPage: React.FC = () => {
-  const { wallets, refreshAll } = useAuth();
+  const { wallets, refreshAll, realtimeVersion } = useAuth();
   const [searchParams] = useSearchParams();
   const [merchants, setMerchants] = useState<MerchantItem[]>([]);
   const [selectedMerchantId, setSelectedMerchantId] = useState("");
@@ -66,7 +66,7 @@ export const MerchantsPage: React.FC = () => {
       .then((r) => setPaymentIntents(r.items))
       .catch(() => {});
   };
-  useEffect(load, []);
+  useEffect(load, [realtimeVersion]);
 
   useEffect(() => {
     const clean = linkRef.trim().toUpperCase();

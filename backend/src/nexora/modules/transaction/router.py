@@ -6,8 +6,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +14,7 @@ from nexora.core.enums import ADMIN_ROLES
 from nexora.core.exceptions import AuthorizationError, NotFoundError
 from nexora.core.money import format_minor
 from nexora.core.pagination import decode_cursor, encode_cursor
+from nexora.core.pdf_writer import PdfDocument
 from nexora.modules.account.models import LedgerAccount
 from nexora.modules.auth.dependencies import AuthContext, get_current_auth
 from nexora.modules.dispute.models import Dispute
@@ -326,14 +325,8 @@ async def download_transaction_receipt(
     if format == "json":
         return detail
 
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A4)
-    width, height = A4
-    y = height - 50
-    c.setFont("Helvetica-Bold", 18)
-    c.drawString(50, y, "NEXAPAY — OFFICIAL TRANSACTION RECEIPT")
-    y -= 28
-    c.setFont("Helvetica", 10)
+    pdf = PdfDocument(left_margin=48)
+    pdf.add_heading("NEXAPAY -- OFFICIAL TRANSACTION RECEIPT", size=17, gap_after=26)
     lines = [
         f"Reference: {detail['reference']}",
         f"Transaction ID: {detail['id']}",
@@ -343,33 +336,30 @@ async def download_transaction_receipt(
         f"Description: {detail['description'] or 'N/A'}",
         f"Created At: {detail['created_at']}",
         f"Completed At: {detail['completed_at'] or 'Pending'}",
-        "-" * 85,
+    ]
+    for line in lines:
+        pdf.add_line(line, font="F1", size=10, leading=17)
+    pdf.add_divider()
+    pdf.add_line(
         f"Double-Entry Proof: Balanced={detail['ledger_balance_proof']['is_balanced']} "
         f"(Debits={detail['ledger_balance_proof']['total_debits_minor']} minor, "
         f"Credits={detail['ledger_balance_proof']['total_credits_minor']} minor)",
-    ]
-    for line in lines:
-        c.drawString(50, y, line)
-        y -= 18
-
-    y -= 8
-    c.setFont("Helvetica-Bold", 11)
-    c.drawString(50, y, "Posted Double-Entry Ledger Legs:")
-    y -= 18
-    c.setFont("Helvetica", 9)
+        font="F1",
+        size=9,
+        leading=18,
+    )
+    pdf.add_gap(6)
+    pdf.add_line("Posted Double-Entry Ledger Legs:", font="F2", size=11, leading=18)
     for leg in detail["ledger_entries"]:
-        c.drawString(
-            55,
-            y,
+        pdf.add_line(
             f"{leg['entry_type']:6s} | {leg['account_code'][:36]:36s} | {leg['amount_formatted']} | After: {leg['balance_after_formatted']}",
+            font="F1",
+            size=9,
+            leading=15,
+            x_offset=4,
         )
-        y -= 15
-        if y < 60:
-            c.showPage()
-            y = height - 50
 
-    c.save()
-    pdf_bytes = buf.getvalue()
+    pdf_bytes = pdf.to_bytes()
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -456,26 +446,15 @@ async def generate_statement(
             headers={"Content-Disposition": f'attachment; filename="statement-{wallet.wallet_reference}.csv"'},
         )
 
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A4)
-    width, height = A4
-    y = height - 50
-    c.setFont("Helvetica-Bold", 15)
-    c.drawString(45, y, f"NEXAPAY STATEMENT — {wallet.wallet_reference} ({wallet.currency})")
-    y -= 22
-    c.setFont("Helvetica", 9)
-    c.drawString(45, y, f"Account Holder: {auth.user.full_name} ({auth.user.email})")
-    y -= 20
+    pdf = PdfDocument(left_margin=45)
+    pdf.add_heading(f"NEXAPAY STATEMENT -- {wallet.wallet_reference} ({wallet.currency})", size=15, gap_after=22)
+    pdf.add_line(f"Account Holder: {auth.user.full_name} ({auth.user.email})", font="F1", size=9, leading=18)
+    pdf.add_divider(width_chars=92)
     for r in rows:
         line = f"{r['date'][:19]} | {r['reference']} | {r['entry_type']:6s} | {r['amount_formatted']} | Bal: {r['balance_after_formatted']} | {r['description'][:30]}"
-        c.drawString(45, y, line)
-        y -= 14
-        if y < 50:
-            c.showPage()
-            y = height - 50
-    c.save()
+        pdf.add_line(line, font="F1", size=9, leading=14)
     return Response(
-        content=buf.getvalue(),
+        content=pdf.to_bytes(),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="statement-{wallet.wallet_reference}.pdf"'},
     )

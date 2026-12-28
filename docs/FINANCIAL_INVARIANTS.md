@@ -1,6 +1,6 @@
 # NexaPay (Nexora Engine) — Financial Accounting Invariants
 
-All financial invariants are enforced at **both** the domain service boundary (`nexora.modules.ledger`) and PostgreSQL database constraints/triggers (`nexora.core.db_triggers`, Alembic `0001`–`0010`).
+All financial invariants are enforced at **both** the domain service boundary (`nexora.modules.ledger`) and PostgreSQL database constraints/triggers (`nexora.core.db_triggers`, Alembic `0001`–`0011`).
 
 ## 1. Zero-Sum Double-Entry & Header Reconciliation
 Every transaction in `ledger_transactions` generates immutable `ledger_posting_batches` and rows in `ledger_entries`:

@@ -4,6 +4,7 @@ import { Activity, CheckCircle2, Download, Play, RefreshCw, RotateCcw, ShieldAle
 import { AppLayout } from "../../components/Layout";
 import { StatusBadge } from "../../components/StatusBadge";
 import { StepUpModal } from "../../components/StepUpModal";
+import { useAuth } from "../../context/AuthContext";
 import { apiRequest, ApiError, downloadProtectedFile } from "../../services/api";
 import type {
   FeePolicyItem,
@@ -28,6 +29,7 @@ type AdminTab =
   | "audit";
 
 export const AdminConsolePage: React.FC = () => {
+  const { realtimeVersion } = useAuth();
   const [tab, setTab] = useState<AdminTab>("overview");
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
   const [users, setUsers] = useState<Array<Record<string, unknown>>>([]);
@@ -155,7 +157,7 @@ export const AdminConsolePage: React.FC = () => {
 
   useEffect(() => {
     loadAll();
-  }, [txFilterStatus]);
+  }, [txFilterStatus, realtimeVersion]);
 
   const setWalletStatus = (walletId: string, status: string) =>
     runSteppedAdminAction(async (stepUpToken) => {

@@ -60,10 +60,10 @@
 | `NFR-PERF-01` | Measurable read/write baselines & k6 scripts | `scripts/http_benchmark.py`, `infrastructure/k6/load-test.js`, `VERIFICATION_REPORT.md` |
 | `NFR-SCAL-01` | Sharded system clearing (`:S0..:S7`) & pool budgets | `ledger/service.py`, `config.py` (`pool_size=8`, `max_overflow=7`), `DEPLOYMENT.md` |
 | `NFR-OBS-01` | Template-normalized Prometheus + JSON logs | `core/metrics.py`, `core/logging.py`, `main.py`, Grafana dashboards |
-| `NFR-MNT-01` | Modular monolith domain boundaries + ADRs + modular `frontend/src/features/*` | `docs/DECISIONS/ADR-001`..`ADR-010`, `ruff`, `mypy`, `tsc -b` |
+| `NFR-MNT-01` | Modular monolith domain boundaries + ADRs + modular `frontend/src/features/*` | `docs/DECISIONS/ADR-001`..`ADR-012`, `ruff`, `mypy`, `tsc -b` |
 | `NFR-PORT-01` | Reproducible containers & lean `.dockerignore` | `backend/.dockerignore`, `frontend/.dockerignore`, `docker-compose*.yml`, CI `containers-smoke` |
 | `NFR-ACC-01` | Accessible forms, eye toggle & clear status alerts | `frontend/src/pages/*`, Playwright E2E `payment_workflows.spec.ts` |
-| `NFR-UX-01` | Distinct `PENDING`/`UNKNOWN` states & `SIMULATED` badges | `Layout.tsx`, `StatusBadge.tsx`, `FxExchangePage.tsx`, `PaymentFlowsPages.tsx` |
+| `NFR-UX-01` | Distinct `PENDING`/`UNKNOWN` states & `SIMULATED` badges | `Layout.tsx`, `StatusBadge.tsx`, `FxExchangePage.tsx`, `PaymentsFeaturePages.tsx` |
 | `NFR-DR-01` | PITR backup/restore runbook & secret rotation drills | `DISASTER_RECOVERY.md`, `OPERATIONS.md` |
 | `NFR-PRIV-01` | Masked lookup, redacted validation errors & restricted views | `user/router.py`, `core/db_roles.py`, `core/logging.py` |
 | `NFR-COMP-01` | Honest demo/simulation scope; zero fake compliance claims | Landing/App banner, `API_SPEC.md`, `README.md`, `VERIFICATION_REPORT.md` |

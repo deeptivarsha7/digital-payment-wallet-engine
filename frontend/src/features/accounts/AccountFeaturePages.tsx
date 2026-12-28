@@ -12,7 +12,7 @@ import type { ActiveSessionItem, TransactionDetail, TransactionItem } from "../.
 
 
 export const RefundsPage: React.FC = () => {
-  const { refreshAll } = useAuth();
+  const { refreshAll, realtimeVersion } = useAuth();
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
   const [recentTxs, setRecentTxs] = useState<TransactionItem[]>([]);
   const [txId, setTxId] = useState("");
@@ -38,7 +38,7 @@ export const RefundsPage: React.FC = () => {
       )
       .catch(() => {});
   };
-  useEffect(load, []);
+  useEffect(load, [realtimeVersion]);
 
   const matchedTx = recentTxs.find((t) => t.id === txId.trim());
   const refundCurrency = matchedTx?.currency || "INR";
@@ -137,7 +137,7 @@ export const RefundsPage: React.FC = () => {
 };
 
 export const RecurringPage: React.FC = () => {
-  const { wallets, refreshAll } = useAuth();
+  const { wallets, refreshAll, realtimeVersion } = useAuth();
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
   const [walletId, setWalletId] = useState("");
   const [recipientEmail, setRecipientEmail] = useState("");
@@ -154,7 +154,7 @@ export const RecurringPage: React.FC = () => {
       .then((r) => setItems(r.items))
       .catch(() => {});
   };
-  useEffect(load, []);
+  useEffect(load, [realtimeVersion]);
 
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -278,6 +278,7 @@ export const RecurringPage: React.FC = () => {
 };
 
 export const DisputesPage: React.FC = () => {
+  const { realtimeVersion } = useAuth();
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
   const [evidenceTitle, setEvidenceTitle] = useState<Record<string, string>>({});
   const [evidenceUrl, setEvidenceUrl] = useState<Record<string, string>>({});
@@ -292,7 +293,7 @@ export const DisputesPage: React.FC = () => {
 
   useEffect(() => {
     loadDisputes();
-  }, []);
+  }, [realtimeVersion]);
 
   const attachEvidence = async (disputeId: string) => {
     setErr(null);

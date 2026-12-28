@@ -9,7 +9,7 @@ import type { TransactionDetail, TransactionItem } from "../../types";
 
 
 export const TransactionsPage: React.FC = () => {
-  const { wallets, refreshAll } = useAuth();
+  const { wallets, refreshAll, realtimeVersion } = useAuth();
   const [items, setItems] = useState<TransactionItem[]>([]);
   const [walletFilter, setWalletFilter] = useState("");
   const [q, setQ] = useState("");
@@ -44,6 +44,12 @@ export const TransactionsPage: React.FC = () => {
     setCursorHistory([]);
     load(null);
   }, [walletFilter, txType, status, load]);
+
+  useEffect(() => {
+    if (realtimeVersion > 0) {
+      load(currentCursor);
+    }
+  }, [realtimeVersion, load, currentCursor]);
 
   const exportWalletId = walletFilter || wallets[0]?.id || "";
 
@@ -207,7 +213,7 @@ export const TransactionsPage: React.FC = () => {
 
 export const TransactionDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
-  const { refreshAll } = useAuth();
+  const { refreshAll, realtimeVersion } = useAuth();
   const [detail, setDetail] = useState<TransactionDetail | null>(null);
   const [disputeReason, setDisputeReason] = useState("UNAUTHORIZED_OR_ERROR");
   const [disputeDesc, setDisputeDesc] = useState("");
@@ -223,7 +229,7 @@ export const TransactionDetailPage: React.FC = () => {
       .then(setDetail)
       .catch((e) => setErr(e instanceof ApiError ? e.message : "Failed to load transaction."));
   };
-  useEffect(load, [id]);
+  useEffect(load, [id, realtimeVersion]);
 
   const syncNow = async () => {
     if (!id) return;

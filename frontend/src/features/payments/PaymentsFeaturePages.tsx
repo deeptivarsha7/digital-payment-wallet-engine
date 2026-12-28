@@ -326,7 +326,7 @@ export const AddMoneyPage: React.FC = () => {
 };
 
 export const SendMoneyPage: React.FC = () => {
-  const { wallets, refreshAll } = useAuth();
+  const { wallets, refreshAll, realtimeVersion } = useAuth();
   const [searchParams] = useSearchParams();
   const [contacts, setContacts] = useState<BeneficiaryItem[]>([]);
   const [recipientEmail, setRecipientEmail] = useState(() => searchParams.get("to") || "");
@@ -376,7 +376,7 @@ export const SendMoneyPage: React.FC = () => {
       .then((r) => setContacts(r.items))
       .catch(() => {});
   };
-  useEffect(loadContacts, []);
+  useEffect(loadContacts, [realtimeVersion]);
 
   const saveBeneficiary = async (identifier: string) => {
     setErr(null);
@@ -659,7 +659,7 @@ export const SendMoneyPage: React.FC = () => {
             <div className="surface-inset" style={{ padding: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
                 <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 700 }}>DUPLICATE PROTECTION KEY</span>
-                <button type="button" className="btn btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setIdemKey(rotateIdempotencyKey("send-money"))}>
+                <button type="button" className="btn btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} disabled={loading} onClick={() => setIdemKey(rotateIdempotencyKey("send-money"))}>
                   <RefreshCw size={12} /> Rotate Key
                 </button>
               </div>
@@ -671,7 +671,7 @@ export const SendMoneyPage: React.FC = () => {
                 <Send size={15} /> {loading ? "Sending..." : "Send Money"}
               </button>
               {lastResult && (
-                <button type="button" className="btn btn-amber" onClick={() => void executeTransfer()}>
+                <button type="button" className="btn btn-amber" disabled={loading} onClick={() => void executeTransfer()}>
                   Test Duplicate Protection
                 </button>
               )}
@@ -760,7 +760,7 @@ export const SendMoneyPage: React.FC = () => {
 };
 
 export const RequestMoneyPage: React.FC = () => {
-  const { user, refreshAll } = useAuth();
+  const { user, refreshAll, realtimeVersion } = useAuth();
   const [items, setItems] = useState<PaymentRequestItem[]>([]);
   const [mode, setMode] = useState<"single" | "split">("single");
   const [payerEmail, setPayerEmail] = useState("");
@@ -780,7 +780,7 @@ export const RequestMoneyPage: React.FC = () => {
       .then((r) => setItems(r.items))
       .catch(() => {});
   };
-  useEffect(load, []);
+  useEffect(load, [realtimeVersion]);
 
   const createReq = async (e: React.FormEvent) => {
     e.preventDefault();

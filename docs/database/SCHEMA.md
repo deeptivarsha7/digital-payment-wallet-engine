@@ -1,6 +1,6 @@
 # NexaPay (Nexora Engine) — Database Schema & Accounting Model
 
-All schema migrations live in `backend/alembic/versions/` (`0001_initial_nexora_schema.py` through `0009_projection_write_guard.py`) using explicit self-contained DDL and PostgreSQL invariant triggers (`backend/src/nexora/core/db_triggers.py`). See [Financial Accounting Invariants](file:///d:/DEEPTI/Projects/payment_system/docs/FINANCIAL_INVARIANTS.md).
+All schema migrations live in `backend/alembic/versions/` (`0001_initial_nexora_schema.py` through `0011_srs_v2_completeness.py`) using explicit self-contained DDL and PostgreSQL invariant triggers (`backend/src/nexora/core/db_triggers.py`). See [Financial Accounting Invariants](../FINANCIAL_INVARIANTS.md).
 
 ---
 
@@ -110,7 +110,7 @@ erDiagram
 
 ---
 
-## 3. Core Tables Summary (43 Relational Tables across Migrations `0001`–`0010`)
+## 3. Core Tables Summary (43 Relational Tables across Migrations `0001`–`0011`)
 
 | Domain | Tables | Key Integrity Guarantees |
 | --- | --- | --- |

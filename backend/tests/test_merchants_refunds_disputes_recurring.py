@@ -87,7 +87,23 @@ async def test_merchant_qr_partial_refunds_settlement_and_statements(client: Asy
         f"/api/v1/transactions/{pay2.json()['transaction_id']}/receipt?format=pdf",
         headers={"Authorization": f"Bearer {cust['access_token']}"},
     )
-    assert pdf_receipt.status_code == 200 and pdf_receipt.content[:4] == b"%PDF"
+    assert (
+        pdf_receipt.status_code == 200
+        and pdf_receipt.content.startswith(b"%PDF-1.4")
+        and b"NEXAPAY -- OFFICIAL TRANSACTION RECEIPT" in pdf_receipt.content
+        and b"%%EOF" in pdf_receipt.content
+    )
+
+    pdf_stmt = await client.get(
+        "/api/v1/statements?format=pdf",
+        headers={"Authorization": f"Bearer {cust['access_token']}"},
+    )
+    assert (
+        pdf_stmt.status_code == 200
+        and pdf_stmt.content.startswith(b"%PDF-1.4")
+        and b"NEXAPAY STATEMENT" in pdf_stmt.content
+        and b"%%EOF" in pdf_stmt.content
+    )
 
     csv_stmt = await client.get(
         "/api/v1/statements?format=csv",
