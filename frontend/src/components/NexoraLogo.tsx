@@ -29,23 +29,23 @@ export const NexoraLogo: React.FC<NexoraLogoProps> = ({
         aria-label="NexaPay logo mark"
         style={{
           flexShrink: 0,
-          filter: "drop-shadow(0 6px 14px rgba(37, 99, 235, 0.28))",
+          filter: "drop-shadow(0 6px 14px rgba(109, 40, 217, 0.3))",
         }}
       >
         <defs>
           <linearGradient id={bgId} x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#0B1324" />
-            <stop offset="55%" stopColor="#16284C" />
-            <stop offset="100%" stopColor="#1D4ED8" />
+            <stop offset="0%" stopColor="#0E0B18" />
+            <stop offset="55%" stopColor="#1D1536" />
+            <stop offset="100%" stopColor="#5B21B6" />
           </linearGradient>
           <linearGradient id={ribbonId} x1="12" y1="12" x2="36" y2="36" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#FFFFFF" />
-            <stop offset="100%" stopColor="#BFDBFE" />
+            <stop offset="100%" stopColor="#DDD6FE" />
           </linearGradient>
           <linearGradient id={goldId} x1="15" y1="14" x2="34" y2="34" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#FDE68A" />
-            <stop offset="55%" stopColor="#F59E0B" />
-            <stop offset="100%" stopColor="#38BDF8" />
+            <stop offset="0%" stopColor="#F5E6C4" />
+            <stop offset="55%" stopColor="#C9A25E" />
+            <stop offset="100%" stopColor="#A78BFA" />
           </linearGradient>
         </defs>
 
@@ -64,13 +64,13 @@ export const NexoraLogo: React.FC<NexoraLogoProps> = ({
         {/* Subtle geometric vault arc */}
         <path
           d="M9 24C9 15.7157 15.7157 9 24 9"
-          stroke="rgba(147, 197, 253, 0.28)"
+          stroke="rgba(196, 181, 253, 0.34)"
           strokeWidth="1.5"
           strokeLinecap="round"
         />
         <path
           d="M39 24C39 32.2843 32.2843 39 24 39"
-          stroke="rgba(251, 191, 36, 0.28)"
+          stroke="rgba(201, 162, 94, 0.36)"
           strokeWidth="1.5"
           strokeLinecap="round"
         />
@@ -95,7 +95,7 @@ export const NexoraLogo: React.FC<NexoraLogoProps> = ({
         />
 
         {/* Precision Equilibrium Node */}
-        <circle cx="24" cy="24" r="2.3" fill="#0B1324" stroke="#FDE68A" strokeWidth="1.4" />
+        <circle cx="24" cy="24" r="2.3" fill="#0E0B18" stroke="#E8D09E" strokeWidth="1.4" />
       </svg>
 
       {showWordmark && (
@@ -122,7 +122,7 @@ export const NexoraLogo: React.FC<NexoraLogoProps> = ({
                 fontWeight: 800,
                 fontSize: size >= 40 ? 20 : 17,
                 letterSpacing: "-0.03em",
-                color: darkSurface ? "#60a5fa" : "#2563eb",
+                color: darkSurface ? "#c4b5fd" : "#6d28d9",
               }}
             >
               Pay

@@ -25,7 +25,7 @@ export const QrCodeBox: React.FC<QrCodeBoxProps> = ({
       width: size * 2,
       margin: 2,
       errorCorrectionLevel: "M",
-      color: { dark: "#09101f", light: "#ffffff" },
+      color: { dark: "#120f24", light: "#ffffff" },
     })
       .then((url: string) => {
         if (active) setDataUrl(url);
@@ -50,7 +50,7 @@ export const QrCodeBox: React.FC<QrCodeBoxProps> = ({
           border: "1px solid var(--border-strong)",
           display: "grid",
           placeItems: "center",
-          boxShadow: "0 10px 24px -10px rgba(9, 16, 31, 0.22)",
+          boxShadow: "0 10px 24px -10px rgba(14, 11, 24, 0.24)",
         }}
       >
         {dataUrl ? (

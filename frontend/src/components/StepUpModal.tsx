@@ -71,7 +71,7 @@ export const StepUpModal: React.FC<StepUpModalProps> = ({
       <div className="modal-card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            {isPinChallenge ? <KeyRound size={22} color="#2563eb" /> : <ShieldCheck size={22} color="#b45309" />}
+            {isPinChallenge ? <KeyRound size={22} color="#6d28d9" /> : <ShieldCheck size={22} color="#b45309" />}
             <h3 style={{ margin: 0, fontSize: 17 }}>
               {isPinChallenge ? "Enter Wallet Transaction PIN" : "Step-Up Authentication Required"}
             </h3>

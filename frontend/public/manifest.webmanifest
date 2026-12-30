@@ -4,8 +4,8 @@
   "description": "NexaPay web application shell for double-entry wallets, P2P transfers, QR checkout, and ledger auditability (online-only financial mutations; no offline payment queueing).",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0B1324",
-  "theme_color": "#0B1324",
+  "background_color": "#0E0B18",
+  "theme_color": "#0E0B18",
   "icons": [
     {
       "src": "/favicon.svg",

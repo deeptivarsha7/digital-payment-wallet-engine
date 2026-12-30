@@ -264,7 +264,7 @@ export const AddMoneyPage: React.FC = () => {
                     borderRadius: 10,
                     cursor: "pointer",
                     gap: 8,
-                    background: selectedMethodId === m.id ? "#eff6ff" : "var(--bg-subtle)",
+                    background: selectedMethodId === m.id ? "#f5f3ff" : "var(--bg-subtle)",
                     border: `1px solid ${selectedMethodId === m.id ? "var(--border-accent)" : "var(--border-subtle)"}`,
                   }}
                 >
@@ -495,7 +495,7 @@ export const SendMoneyPage: React.FC = () => {
                       padding: "6px 11px",
                       fontSize: 12,
                       borderColor: recipientEmail === c.email || (c.pay_handle && recipientEmail === `@${c.pay_handle}`) ? "var(--brand-primary)" : undefined,
-                      background: recipientEmail === c.email || (c.pay_handle && recipientEmail === `@${c.pay_handle}`) ? "#eff6ff" : undefined,
+                      background: recipientEmail === c.email || (c.pay_handle && recipientEmail === `@${c.pay_handle}`) ? "#f5f3ff" : undefined,
                     }}
                     onClick={() => {
                       setRecipientEmail(c.email);

@@ -220,7 +220,7 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
             </NavLink>
             {user && ADMIN_ROLES.has(user.role) && (
               <NavLink to="/admin" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}>
-                <span style={{ display: "flex", alignItems: "center", gap: 9, color: "#93c5fd" }}>
+                <span style={{ display: "flex", alignItems: "center", gap: 9, color: "#c4b5fd" }}>
                   <ShieldAlert size={16} /> Admin Operations
                 </span>
               </NavLink>
@@ -241,7 +241,7 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
                 width: 34,
                 height: 34,
                 borderRadius: "50%",
-                background: "linear-gradient(135deg, #2563eb 0%, #6366f1 100%)",
+                background: "linear-gradient(135deg, #5b21b6 0%, #c9a25e 100%)",
                 color: "#ffffff",
                 display: "grid",
                 placeItems: "center",
@@ -401,11 +401,11 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
                 style={{
                   padding: "6px 13px",
                   borderRadius: 10,
-                  background: "#eef2ff",
-                  border: "1px solid #c7d2fe",
+                  background: "#f5f3ff",
+                  border: "1px solid #ddd6fe",
                   fontSize: 13,
                   fontWeight: 700,
-                  color: "#1e40af",
+                  color: "#5b21b6",
                 }}
                 title="Primary Wallet Available Balance"
               >
@@ -438,8 +438,8 @@ export const AppLayout: React.FC<{ title: string; subtitle?: string; children: R
             margin: "12px 30px 0",
             padding: "7px 14px",
             borderRadius: 10,
-            background: "rgba(37, 99, 235, 0.08)",
-            border: "1px solid rgba(37, 99, 235, 0.2)",
+            background: "rgba(109, 40, 217, 0.08)",
+            border: "1px solid rgba(109, 40, 217, 0.2)",
             fontSize: 12,
             color: "var(--text-secondary)",
             display: "flex",

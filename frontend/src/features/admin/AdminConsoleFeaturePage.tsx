@@ -1324,7 +1324,7 @@ export const AdminConsolePage: React.FC = () => {
       {tab === "workers" && (
         <div className="card">
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-            <Activity size={18} color="#2563eb" />
+            <Activity size={18} color="#6d28d9" />
             <h3 style={{ margin: 0 }}>Background Worker Heartbeats</h3>
           </div>
           {workers.length === 0 ? (

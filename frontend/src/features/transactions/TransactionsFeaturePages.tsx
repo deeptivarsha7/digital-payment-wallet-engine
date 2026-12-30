@@ -288,7 +288,7 @@ export const TransactionDetailPage: React.FC = () => {
           <div className="card card-hero" style={{ marginBottom: 20 }}>
             <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
               <div>
-                <div className="mono" style={{ fontSize: 13, color: "#93c5fd" }}>{detail.reference}</div>
+                <div className="mono" style={{ fontSize: 13, color: "#c4b5fd" }}>{detail.reference}</div>
                 <h2 className="tabular" style={{ margin: "6px 0", fontSize: 32, color: "#ffffff" }}>{detail.amount_formatted}</h2>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                   <StatusBadge status={detail.status} />
@@ -342,7 +342,7 @@ export const TransactionDetailPage: React.FC = () => {
                   {detail.refunded_amount_formatted || `${detail.refunded_amount_minor} minor`} ({detail.refunds.length} refunds / {detail.disputes.length} disputes)
                   {detail.related_transaction_id && detail.related_transaction_reference && (
                     <div>
-                      <Link to={`/transactions/${detail.related_transaction_id}`} className="mono" style={{ color: "#93c5fd", textDecoration: "underline" }}>
+                      <Link to={`/transactions/${detail.related_transaction_id}`} className="mono" style={{ color: "#c4b5fd", textDecoration: "underline" }}>
                         Linked: {detail.related_transaction_reference}
                       </Link>
                     </div>

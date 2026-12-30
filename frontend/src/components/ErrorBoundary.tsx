@@ -25,7 +25,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
             display: "grid",
             placeItems: "center",
             padding: 24,
-            background: "var(--bg-canvas, #0b1020)",
+            background: "var(--bg-canvas, #0e0b18)",
             color: "var(--text-primary, #f8fafc)",
           }}
         >
@@ -41,7 +41,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
                 padding: "10px 18px",
                 borderRadius: 10,
                 border: "none",
-                background: "var(--brand-primary, #2563eb)",
+                background: "var(--brand-primary, #6d28d9)",
                 color: "#fff",
                 cursor: "pointer",
                 fontWeight: 600,

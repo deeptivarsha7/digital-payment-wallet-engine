@@ -39,7 +39,7 @@ export const ReceiveQrModal: React.FC<ReceiveQrModalProps> = ({ open, onClose })
       <div className="modal-card" style={{ maxWidth: 440 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <QrCode size={20} color="#2563eb" />
+            <QrCode size={20} color="#6d28d9" />
             <div>
               <h3 style={{ margin: 0, fontSize: 17 }}>My NexaPay Receive QR</h3>
               <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
@@ -61,7 +61,7 @@ export const ReceiveQrModal: React.FC<ReceiveQrModalProps> = ({ open, onClose })
             alignItems: "center",
             gap: 10,
             marginBottom: 14,
-            background: "linear-gradient(180deg, #ffffff 0%, #f8fafc 100%)",
+            background: "linear-gradient(180deg, #ffffff 0%, #faf9fe 100%)",
           }}
         >
           <div style={{ fontWeight: 700, fontSize: 15 }}>{user.full_name}</div>

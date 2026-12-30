@@ -103,7 +103,7 @@ export const NotificationsFeaturePage: React.FC = () => {
 
         <div className="card">
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-            <Sliders size={18} color="#2563eb" />
+            <Sliders size={18} color="#6d28d9" />
             <h3 style={{ margin: 0 }}>Channel Preferences</h3>
           </div>
           <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 0 }}>

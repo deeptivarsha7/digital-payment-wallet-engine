@@ -99,7 +99,7 @@ export const SupportPage: React.FC = () => {
       <div className="grid-2" style={{ alignItems: "start", marginBottom: 22 }}>
         <div className="card">
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
-            <MessageSquarePlus size={18} color="#2563eb" />
+            <MessageSquarePlus size={18} color="#6d28d9" />
             <h3 style={{ margin: 0 }}>Open a Support Ticket</h3>
           </div>
           <form onSubmit={createCase} style={{ display: "flex", flexDirection: "column", gap: 12 }}>

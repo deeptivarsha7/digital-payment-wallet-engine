@@ -299,7 +299,7 @@ export const MerchantsPage: React.FC = () => {
               <input className="input mono" placeholder="Optional MPL-... code" value={linkRef} onChange={(e) => setLinkRef(e.target.value)} />
             </div>
             {resolvedLink && (
-              <div className="surface-inset" style={{ padding: 12, borderColor: "var(--border-accent)", background: "#eff6ff" }}>
+              <div className="surface-inset" style={{ padding: 12, borderColor: "var(--border-accent)", background: "#f5f3ff" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                   <strong style={{ fontSize: 13 }}>{resolvedLink.business_name}</strong>
                   <StatusBadge status={resolvedLink.status} />
@@ -339,7 +339,7 @@ export const MerchantsPage: React.FC = () => {
               />
               <div style={{ flex: 1, minWidth: 180 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                  <QrCode size={17} color="#1d4ed8" />
+                  <QrCode size={17} color="#6d28d9" />
                   <strong>Scannable QR Checkout Ready</strong>
                 </div>
                 <div className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)", wordBreak: "break-all", marginBottom: 10 }}>

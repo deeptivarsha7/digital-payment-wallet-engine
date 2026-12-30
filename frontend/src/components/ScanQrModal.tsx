@@ -204,7 +204,7 @@ export const ScanQrModal: React.FC<ScanQrModalProps> = ({ open, onClose }) => {
       <div className="modal-card" style={{ maxWidth: 480 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <QrCode size={20} color="#2563eb" />
+            <QrCode size={20} color="#6d28d9" />
             <div>
               <h3 style={{ margin: 0, fontSize: 17 }}>Scan &amp; Pay</h3>
               <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
@@ -239,7 +239,7 @@ export const ScanQrModal: React.FC<ScanQrModalProps> = ({ open, onClose }) => {
         </div>
 
         {previewLink && (
-          <div className="surface-inset" style={{ padding: 14, marginBottom: 14, borderColor: "var(--border-accent)", background: "#eff6ff" }}>
+          <div className="surface-inset" style={{ padding: 14, marginBottom: 14, borderColor: "var(--border-accent)", background: "#f5f3ff" }}>
             <div style={{ fontWeight: 700, fontSize: 15 }}>{previewLink.business_name}</div>
             <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)", margin: "4px 0 8px" }}>
               {previewLink.reference} · {previewLink.merchant_code} · {previewLink.amount_formatted || "Open amount"}

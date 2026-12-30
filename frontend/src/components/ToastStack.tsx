@@ -29,12 +29,12 @@ export const ToastStack: React.FC = () => {
             key={t.id}
             className="animate-in"
             style={{
-              background: "#09101f",
+              background: "#0e0b18",
               color: "#f8fafc",
-              border: `1px solid ${isErr ? "rgba(251, 191, 36, 0.45)" : isOk ? "rgba(52, 211, 153, 0.45)" : "rgba(96, 165, 250, 0.4)"}`,
+              border: `1px solid ${isErr ? "rgba(232, 208, 158, 0.45)" : isOk ? "rgba(52, 211, 153, 0.45)" : "rgba(167, 139, 250, 0.42)"}`,
               borderRadius: 14,
               padding: "13px 14px",
-              boxShadow: "0 20px 44px rgba(2, 6, 23, 0.42)",
+              boxShadow: "0 20px 44px rgba(10, 7, 20, 0.44)",
               display: "flex",
               alignItems: "flex-start",
               gap: 11,
@@ -42,11 +42,11 @@ export const ToastStack: React.FC = () => {
           >
             <div style={{ marginTop: 2, flexShrink: 0 }}>
               {isErr ? (
-                <AlertTriangle size={17} color="#fbbf24" />
+                <AlertTriangle size={17} color="#e8d09e" />
               ) : isOk ? (
                 <CheckCircle2 size={17} color="#34d399" />
               ) : (
-                <Info size={17} color="#60a5fa" />
+                <Info size={17} color="#a78bfa" />
               )}
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>

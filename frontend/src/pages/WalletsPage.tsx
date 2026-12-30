@@ -158,9 +158,9 @@ export const WalletsPage: React.FC = () => {
                       placeItems: "center",
                       fontWeight: 800,
                       fontSize: 15,
-                      background: isPrimary ? "rgba(255,255,255,0.14)" : "linear-gradient(135deg, #eff6ff, #e0e7ff)",
-                      color: isPrimary ? "#fde68a" : "#1d4ed8",
-                      border: isPrimary ? "1px solid rgba(255,255,255,0.22)" : "1px solid rgba(37,99,235,0.18)",
+                      background: isPrimary ? "rgba(255,255,255,0.14)" : "linear-gradient(135deg, #f5f3ff, #ede9fe)",
+                      color: isPrimary ? "#e8d09e" : "#6d28d9",
+                      border: isPrimary ? "1px solid rgba(255,255,255,0.22)" : "1px solid rgba(109, 40, 217, 0.2)",
                     }}
                   >
                     {badgeSym}
@@ -179,14 +179,14 @@ export const WalletsPage: React.FC = () => {
                             padding: "2px 8px",
                             borderRadius: 999,
                             background: "rgba(255,255,255,0.16)",
-                            color: "#fde68a",
+                            color: "#e8d09e",
                           }}
                         >
                           PRIMARY
                         </span>
                       )}
                     </div>
-                    <div className="mono" style={{ fontSize: 12, color: isPrimary ? "#93c5fd" : "var(--text-muted)", marginTop: 2 }}>
+                    <div className="mono" style={{ fontSize: 12, color: isPrimary ? "#c4b5fd" : "var(--text-muted)", marginTop: 2 }}>
                       {w.wallet_reference}
                     </div>
                   </div>
@@ -216,7 +216,7 @@ export const WalletsPage: React.FC = () => {
                   <div style={{ fontSize: 10.5, letterSpacing: "0.05em", color: isPrimary ? "#94a3b8" : "var(--text-muted)" }}>
                     HELD
                   </div>
-                  <div className="tabular" style={{ fontWeight: 700, color: isPrimary ? "#fcd34d" : "var(--color-warning)", marginTop: 2 }}>
+                  <div className="tabular" style={{ fontWeight: 700, color: isPrimary ? "#e8d09e" : "var(--color-warning)", marginTop: 2 }}>
                     {w.held_formatted}
                   </div>
                 </div>

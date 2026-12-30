@@ -90,10 +90,10 @@ export const DashboardPage: React.FC = () => {
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#cbd5e1", fontWeight: 600 }}>
-                <WalletIcon size={14} color="#93c5fd" />
+                <WalletIcon size={14} color="#c4b5fd" />
                 {activeWallet ? `${activeWallet.label} (${activeWallet.wallet_reference})` : "Primary Wallet"}
                 {user?.pay_handle && (
-                  <span className="mono" style={{ color: "#93c5fd" }}>
+                  <span className="mono" style={{ color: "#c4b5fd" }}>
                     · @{user.pay_handle}
                   </span>
                 )}
@@ -134,7 +134,7 @@ export const DashboardPage: React.FC = () => {
           </div>
           <div className="nx-stat-glass">
             <div style={{ fontSize: 10.5, letterSpacing: "0.06em", color: "#94a3b8" }}>HELD (RESERVED)</div>
-            <div className="tabular" style={{ fontSize: 17, fontWeight: 700, color: "#fcd34d", marginTop: 3 }}>
+            <div className="tabular" style={{ fontSize: 17, fontWeight: 700, color: "#e8d09e", marginTop: 3 }}>
               {activeWallet?.held_formatted || "₹0.00"}
             </div>
           </div>
@@ -193,12 +193,12 @@ export const DashboardPage: React.FC = () => {
             alignItems: "center",
             flexWrap: "wrap",
             gap: 12,
-            borderColor: "#bfdbfe",
-            background: "#f8fbff",
+            borderColor: "#ddd6fe",
+            background: "#faf9fe",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <ShieldCheck size={18} color="#2563eb" />
+            <ShieldCheck size={18} color="#6d28d9" />
             <div>
               <div style={{ fontWeight: 700, fontSize: 13.5 }}>Complete Your Wallet Protection</div>
               <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
@@ -249,7 +249,7 @@ export const DashboardPage: React.FC = () => {
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ display: "flex", height: 9, borderRadius: 99, overflow: "hidden", background: "#e2e8f0" }}>
                 {portfolio.breakdown.map((b, idx) => {
-                  const colors = ["#2563eb", "#06b6d4", "#10b981", "#6366f1", "#f59e0b"];
+                  const colors = ["#6d28d9", "#c9a25e", "#059669", "#8b5cf6", "#4338ca"];
                   return (
                     <div
                       key={b.wallet_id}
@@ -299,11 +299,11 @@ export const DashboardPage: React.FC = () => {
                       <rect x={xBase} y={94 - inH} width={9} height={inH} rx={3} fill="#10b981">
                         <title>{`${pt.date} Inflow: ${pt.inflow_formatted}`}</title>
                       </rect>
-                      <rect x={xBase + 11} y={94 - outH} width={9} height={outH} rx={3} fill="#3b82f6">
+                      <rect x={xBase + 11} y={94 - outH} width={9} height={outH} rx={3} fill="#7c3aed">
                         <title>{`${pt.date} Outflow: ${pt.outflow_formatted}`}</title>
                       </rect>
                       {idx % 3 === 0 && (
-                        <text x={xBase + 10} y={110} textAnchor="middle" fontSize="9" fill="#64748b">
+                        <text x={xBase + 10} y={110} textAnchor="middle" fontSize="9" fill="#6d6887">
                           {pt.label}
                         </text>
                       )}
@@ -347,7 +347,7 @@ export const DashboardPage: React.FC = () => {
                         height: "100%",
                         width: `${Math.max(6, (cat.spent_minor / maxCat) * 100)}%`,
                         borderRadius: 99,
-                        background: "linear-gradient(90deg, #2563eb 0%, #4f46e5 55%, #06b6d4 100%)",
+                        background: "linear-gradient(90deg, #5b21b6 0%, #7c3aed 55%, #c9a25e 100%)",
                       }}
                     />
                   </div>
@@ -482,11 +482,11 @@ export const DashboardPage: React.FC = () => {
                     gap: 10,
                     padding: "11px 13px",
                     borderRadius: 12,
-                    background: "#eff6ff",
-                    border: "1px solid #bfdbfe",
+                    background: "#f5f3ff",
+                    border: "1px solid #ddd6fe",
                   }}
                 >
-                  <AlertTriangle size={16} color="#1d4ed8" style={{ marginTop: 2 }} />
+                  <AlertTriangle size={16} color="#6d28d9" style={{ marginTop: 2 }} />
                   <div>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>{a.title}</div>
                     <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{a.message}</div>

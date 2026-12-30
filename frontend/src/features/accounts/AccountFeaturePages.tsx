@@ -586,7 +586,7 @@ export const SecurityAndProfilePage: React.FC<{ mode: "security" | "profile" }> 
             <div className="card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <KeyRound size={18} color="#2563eb" />
+                  <KeyRound size={18} color="#6d28d9" />
                   <h3 style={{ margin: 0 }}>Wallet Transaction PIN</h3>
                 </div>
                 <StatusBadge status={user?.has_transaction_pin ? (user?.require_pin_on_payments ? "PIN_REQUIRED" : "PIN_SET") : "PIN_NOT_SET"} />

@@ -84,7 +84,7 @@ export const LandingPage: React.FC = () => {
               width: 460,
               height: 460,
               borderRadius: "50%",
-              background: "radial-gradient(circle, rgba(6, 182, 212, 0.24), transparent 68%)",
+              background: "radial-gradient(circle, rgba(167, 139, 250, 0.24), transparent 68%)",
               top: -160,
               right: 40,
               pointerEvents: "none",
@@ -97,7 +97,7 @@ export const LandingPage: React.FC = () => {
               width: 320,
               height: 320,
               borderRadius: "50%",
-              background: "radial-gradient(circle, rgba(245, 158, 11, 0.16), transparent 68%)",
+              background: "radial-gradient(circle, rgba(201, 162, 94, 0.18), transparent 68%)",
               bottom: -130,
               left: "36%",
               pointerEvents: "none",
@@ -113,14 +113,14 @@ export const LandingPage: React.FC = () => {
                 padding: "6px 14px",
                 borderRadius: 999,
                 background: "rgba(255,255,255,0.09)",
-                border: "1px solid rgba(147, 197, 253, 0.28)",
+                border: "1px solid rgba(196, 181, 253, 0.34)",
                 fontSize: 12,
                 fontWeight: 600,
-                color: "#e0f2fe",
+                color: "#ede9fe",
                 marginBottom: 22,
               }}
             >
-              <Sparkles size={14} color="#fcd34d" />
+              <Sparkles size={14} color="#e8d09e" />
               Next-Generation Digital Wallet
             </div>
 
@@ -185,7 +185,7 @@ export const LandingPage: React.FC = () => {
                 <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 2 }}>INR, USD, EUR, GBP & more</div>
               </div>
               <div>
-                <div className="tabular" style={{ fontSize: 24, fontWeight: 800, color: "#fcd34d" }}>
+                <div className="tabular" style={{ fontSize: 24, fontWeight: 800, color: "#e8d09e" }}>
                   1-Tap Guard
                 </div>
                 <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 2 }}>Instant freeze & 2FA shield</div>
@@ -218,16 +218,16 @@ export const LandingPage: React.FC = () => {
                 style={{ position: "absolute", right: -24, bottom: -28, opacity: 0.14 }}
               >
                 <circle cx="80" cy="80" r="68" stroke="#FFFFFF" strokeWidth="1" />
-                <circle cx="80" cy="80" r="52" stroke="#FDE68A" strokeWidth="1" />
-                <circle cx="80" cy="80" r="36" stroke="#38BDF8" strokeWidth="1" />
+                <circle cx="80" cy="80" r="52" stroke="#E8D09E" strokeWidth="1" />
+                <circle cx="80" cy="80" r="36" stroke="#A78BFA" strokeWidth="1" />
               </svg>
 
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 26, position: "relative" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   {/* Gold EMV Chip */}
                   <svg width="38" height="28" viewBox="0 0 36 26" fill="none">
-                    <rect x="1" y="1" width="34" height="24" rx="5" fill="#FCD34D" fillOpacity="0.96" stroke="#F59E0B" />
-                    <path d="M12 1V25M24 1V25M1 9H12M24 9H35M1 17H12M24 17H35" stroke="#92400E" strokeOpacity="0.45" />
+                    <rect x="1" y="1" width="34" height="24" rx="5" fill="#E8D09E" fillOpacity="0.96" stroke="#C9A25E" />
+                    <path d="M12 1V25M24 1V25M1 9H12M24 9H35M1 17H12M24 17H35" stroke="#78531E" strokeOpacity="0.45" />
                   </svg>
                   {/* Contactless Wave */}
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.82)" strokeWidth="2" strokeLinecap="round">
@@ -241,18 +241,18 @@ export const LandingPage: React.FC = () => {
                     fontSize: 10.5,
                     fontWeight: 800,
                     letterSpacing: "0.18em",
-                    color: "#fde68a",
+                    color: "#e8d09e",
                     padding: "4px 11px",
                     borderRadius: 999,
-                    background: "rgba(253, 230, 138, 0.12)",
-                    border: "1px solid rgba(253, 230, 138, 0.28)",
+                    background: "rgba(232, 208, 158, 0.12)",
+                    border: "1px solid rgba(232, 208, 158, 0.32)",
                   }}
                 >
                   NEXAPAY PLATINUM
                 </span>
               </div>
 
-              <div style={{ fontSize: 11, color: "#93c5fd", letterSpacing: "0.09em", fontWeight: 600, marginBottom: 4, position: "relative" }}>
+              <div style={{ fontSize: 11, color: "#c4b5fd", letterSpacing: "0.09em", fontWeight: 600, marginBottom: 4, position: "relative" }}>
                 GLOBAL MULTI-CURRENCY VAULT
               </div>
               <div className="tabular" style={{ fontSize: 34, fontWeight: 800, color: "#ffffff", letterSpacing: "-0.025em", marginBottom: 20, position: "relative" }}>
@@ -288,14 +288,14 @@ export const LandingPage: React.FC = () => {
               <div
                 style={{
                   background: "rgba(255, 255, 255, 0.98)",
-                  color: "#0b1324",
+                  color: "#120f24",
                   borderRadius: 18,
                   padding: "16px 18px",
-                  boxShadow: "0 18px 38px rgba(2, 6, 23, 0.42)",
+                  boxShadow: "0 18px 38px rgba(10, 7, 20, 0.45)",
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                  <span style={{ fontSize: 10.5, fontWeight: 700, color: "#64748b", letterSpacing: "0.06em" }}>
+                  <span style={{ fontSize: 10.5, fontWeight: 700, color: "#6d6887", letterSpacing: "0.06em" }}>
                     INSTANT ARRIVAL
                   </span>
                   <span
@@ -311,17 +311,17 @@ export const LandingPage: React.FC = () => {
                     Verified
                   </span>
                 </div>
-                <div className="tabular" style={{ fontSize: 20, fontWeight: 800, color: "#0b1324", marginBottom: 2 }}>
+                <div className="tabular" style={{ fontSize: 20, fontWeight: 800, color: "#120f24", marginBottom: 2 }}>
                   +₹12,450.00
                 </div>
-                <div style={{ fontSize: 11.5, color: "#475569" }}>Zero fee · Official receipt issued</div>
+                <div style={{ fontSize: 11.5, color: "#4c4663" }}>Zero fee · Official receipt issued</div>
               </div>
 
               <div
                 style={{
-                  background: "rgba(9, 16, 31, 0.8)",
+                  background: "rgba(14, 11, 24, 0.84)",
                   backdropFilter: "blur(14px)",
-                  border: "1px solid rgba(147, 197, 253, 0.24)",
+                  border: "1px solid rgba(196, 181, 253, 0.28)",
                   borderRadius: 18,
                   padding: "16px 18px",
                   color: "#ffffff",
@@ -331,7 +331,7 @@ export const LandingPage: React.FC = () => {
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: 10.5, color: "#93c5fd", fontWeight: 700, letterSpacing: "0.06em" }}>
+                  <span style={{ fontSize: 10.5, color: "#c4b5fd", fontWeight: 700, letterSpacing: "0.06em" }}>
                     SPENDING PULSE
                   </span>
                   <span style={{ width: 7, height: 7, borderRadius: "50%", background: "#34d399" }} />
@@ -339,8 +339,8 @@ export const LandingPage: React.FC = () => {
                 <svg width="100%" height="38" viewBox="0 0 140 38" fill="none">
                   <defs>
                     <linearGradient id="pulseFill" x1="0" y1="0" x2="0" y2="38" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.4" />
-                      <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
+                      <stop offset="0%" stopColor="#A78BFA" stopOpacity="0.42" />
+                      <stop offset="100%" stopColor="#A78BFA" stopOpacity="0" />
                     </linearGradient>
                   </defs>
                   <path
@@ -349,11 +349,11 @@ export const LandingPage: React.FC = () => {
                   />
                   <path
                     d="M4 29 C 24 27, 32 14, 52 18 C 72 22, 86 7, 108 11 C 122 14, 130 6, 136 4"
-                    stroke="#38BDF8"
+                    stroke="#A78BFA"
                     strokeWidth="2.6"
                     strokeLinecap="round"
                   />
-                  <circle cx="136" cy="4" r="3.6" fill="#FDE68A" />
+                  <circle cx="136" cy="4" r="3.6" fill="#E8D09E" />
                 </svg>
                 <div style={{ fontSize: 11.5, color: "#6ee7b7", fontWeight: 600 }}>Protected by 2FA</div>
               </div>
@@ -364,10 +364,10 @@ export const LandingPage: React.FC = () => {
         {/* Capabilities Trust Ribbon */}
         <section className="card landing-ribbon">
           {[
-            { icon: <Zap size={15} color="#2563eb" />, bg: "#eff6ff", label: "Zero-fee instant transfers" },
+            { icon: <Zap size={15} color="#6d28d9" />, bg: "#f5f3ff", label: "Zero-fee instant transfers" },
             { icon: <Globe size={15} color="#047857" />, bg: "#ecfdf5", label: "8 global currencies" },
             { icon: <ShieldCheck size={15} color="#b45309" />, bg: "#fffbeb", label: "1-click wallet freeze & 2FA" },
-            { icon: <FileText size={15} color="#4f46e5" />, bg: "#eef2ff", label: "Verified PDF & CSV statements" },
+            { icon: <FileText size={15} color="#9a7432" />, bg: "#fcf7ec", label: "Verified PDF & CSV statements" },
           ].map((item) => (
             <div key={item.label} style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 13.5, fontWeight: 600, color: "var(--text-primary)" }}>
               <span
@@ -392,8 +392,8 @@ export const LandingPage: React.FC = () => {
           <div
             className="card feature-card"
             style={{
-              background: "linear-gradient(135deg, #ffffff 0%, #eff6ff 100%)",
-              borderColor: "rgba(37, 99, 235, 0.16)",
+              background: "linear-gradient(135deg, #ffffff 0%, #f5f3ff 100%)",
+              borderColor: "rgba(109, 40, 217, 0.18)",
               padding: 32,
               display: "flex",
               flexDirection: "column",
@@ -421,9 +421,9 @@ export const LandingPage: React.FC = () => {
                     padding: "6px 12px",
                     borderRadius: 999,
                     background: "#ffffff",
-                    border: "1px solid rgba(37,99,235,0.18)",
-                    color: "#09101f",
-                    boxShadow: "0 4px 10px rgba(37, 99, 235, 0.06)",
+                    border: "1px solid rgba(109, 40, 217, 0.2)",
+                    color: "#120f24",
+                    boxShadow: "0 4px 10px rgba(109, 40, 217, 0.07)",
                   }}
                 >
                   {cur}
@@ -459,7 +459,7 @@ export const LandingPage: React.FC = () => {
                 height: 88,
                 borderRadius: 20,
                 background: "rgba(255,255,255,0.09)",
-                border: "1px solid rgba(147, 197, 253, 0.34)",
+                border: "1px solid rgba(196, 181, 253, 0.36)",
                 display: "grid",
                 placeItems: "center",
                 flexShrink: 0,
@@ -467,16 +467,16 @@ export const LandingPage: React.FC = () => {
               }}
             >
               <svg width="46" height="46" viewBox="0 0 46 46" fill="none">
-                <rect x="3" y="3" width="15" height="15" rx="3.5" stroke="#93C5FD" strokeWidth="3" />
-                <rect x="8" y="8" width="5" height="5" rx="1" fill="#FDE68A" />
-                <rect x="28" y="3" width="15" height="15" rx="3.5" stroke="#93C5FD" strokeWidth="3" />
+                <rect x="3" y="3" width="15" height="15" rx="3.5" stroke="#C4B5FD" strokeWidth="3" />
+                <rect x="8" y="8" width="5" height="5" rx="1" fill="#E8D09E" />
+                <rect x="28" y="3" width="15" height="15" rx="3.5" stroke="#C4B5FD" strokeWidth="3" />
                 <rect x="33" y="8" width="5" height="5" rx="1" fill="#6EE7B7" />
-                <rect x="3" y="28" width="15" height="15" rx="3.5" stroke="#93C5FD" strokeWidth="3" />
-                <rect x="8" y="33" width="5" height="5" rx="1" fill="#93C5FD" />
+                <rect x="3" y="28" width="15" height="15" rx="3.5" stroke="#C4B5FD" strokeWidth="3" />
+                <rect x="8" y="33" width="5" height="5" rx="1" fill="#C4B5FD" />
                 <rect x="27" y="27" width="6" height="6" rx="1.5" fill="#FFFFFF" />
-                <rect x="37" y="27" width="6" height="6" rx="1.5" fill="#93C5FD" />
-                <rect x="27" y="37" width="6" height="6" rx="1.5" fill="#93C5FD" />
-                <rect x="37" y="37" width="6" height="6" rx="1.5" fill="#FDE68A" />
+                <rect x="37" y="27" width="6" height="6" rx="1.5" fill="#C4B5FD" />
+                <rect x="27" y="37" width="6" height="6" rx="1.5" fill="#C4B5FD" />
+                <rect x="37" y="37" width="6" height="6" rx="1.5" fill="#E8D09E" />
               </svg>
             </div>
           </div>
@@ -508,7 +508,7 @@ export const LandingPage: React.FC = () => {
             {[
               {
                 icon: <Smartphone size={20} color="#ffffff" />,
-                bg: "linear-gradient(135deg, #2563eb, #0284c7)",
+                bg: "linear-gradient(135deg, #5b21b6, #7c3aed)",
                 title: "Send in Seconds",
                 desc: "Pay friends or family by name or email instantly, or fire off clean split-bill requests in one tap.",
               },
@@ -520,19 +520,19 @@ export const LandingPage: React.FC = () => {
               },
               {
                 icon: <CreditCard size={20} color="#ffffff" />,
-                bg: "linear-gradient(135deg, #d97706, #ea580c)",
+                bg: "linear-gradient(135deg, #9a7432, #c9a25e)",
                 title: "Zero-Surprise Holds",
                 desc: "Know down to the rupee what is Available vs. Held for payout—bank declines bounce back automatically.",
               },
               {
                 icon: <Building2 size={20} color="#ffffff" />,
-                bg: "linear-gradient(135deg, #4f46e5, #7c3aed)",
+                bg: "linear-gradient(135deg, #4338ca, #6d28d9)",
                 title: "Merchant QR & Refunds",
                 desc: "Accept instant customer wallet payments with scannable links and handle full or partial refunds cleanly.",
               },
               {
                 icon: <CalendarClock size={20} color="#ffffff" />,
-                bg: "linear-gradient(135deg, #0284c7, #2563eb)",
+                bg: "linear-gradient(135deg, #1e1638, #5b21b6)",
                 title: "Bills on Autopilot",
                 desc: "Automate rent, retainers, or allowances daily, weekly, or monthly—with PDF statements ready anytime.",
               },
@@ -594,14 +594,14 @@ export const LandingPage: React.FC = () => {
                 desc: "Enable authenticator 2FA, customize daily limits, and lock or export PDF statements anytime.",
               },
             ].map((item) => (
-              <div key={item.step} className="card feature-card" style={{ borderTop: "3px solid rgba(37, 99, 235, 0.25)" }}>
+              <div key={item.step} className="card feature-card" style={{ borderTop: "3px solid rgba(109, 40, 217, 0.28)" }}>
                 <div
                   className="mono"
                   style={{
                     fontSize: 12,
                     fontWeight: 800,
                     color: "#ffffff",
-                    background: "linear-gradient(135deg, #2563eb, #4f46e5)",
+                    background: "linear-gradient(135deg, #5b21b6, #7c3aed)",
                     display: "inline-block",
                     padding: "4px 12px",
                     borderRadius: 999,
@@ -641,7 +641,7 @@ export const LandingPage: React.FC = () => {
               </div>
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-                  <Lock size={18} color="#1d4ed8" />
+                  <Lock size={18} color="#6d28d9" />
                   <h3 style={{ margin: 0, fontSize: 16 }}>2. Protected on Every Tap</h3>
                 </div>
                 <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-secondary)", lineHeight: 1.65 }}>
@@ -675,7 +675,7 @@ export const LandingPage: React.FC = () => {
           }}
         >
           <div style={{ maxWidth: 620 }}>
-            <div style={{ fontSize: 12, fontWeight: 700, color: "#fde68a", letterSpacing: "0.09em", marginBottom: 8 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "#e8d09e", letterSpacing: "0.09em", marginBottom: 8 }}>
               NEXAPAY · ONE TAP. INFINITE POSSIBILITIES.
             </div>
             <h2 style={{ margin: "0 0 8px", fontSize: 30, color: "#ffffff", letterSpacing: "-0.028em" }}>

@@ -15,13 +15,13 @@ const authCanvasStyle: React.CSSProperties = {
   justifyContent: "center",
   padding: "28px 20px",
   background:
-    "radial-gradient(circle at 16% 10%, rgba(37,99,235,0.12), transparent 40%), radial-gradient(circle at 86% 88%, rgba(6,182,212,0.1), transparent 40%), var(--bg-canvas)",
+    "radial-gradient(circle at 16% 10%, rgba(109, 40, 217, 0.13), transparent 40%), radial-gradient(circle at 86% 88%, rgba(201, 162, 94, 0.12), transparent 40%), var(--bg-canvas)",
 };
 
 const cardAccentBar: React.CSSProperties = {
   height: 4,
   borderRadius: "22px 22px 0 0",
-  background: "linear-gradient(90deg, #2563eb 0%, #4f46e5 50%, #06b6d4 100%)",
+  background: "linear-gradient(90deg, #5b21b6 0%, #7c3aed 55%, #c9a25e 100%)",
   margin: "-30px -30px 24px -30px",
 };
 
